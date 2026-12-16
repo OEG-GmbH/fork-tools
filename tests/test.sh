@@ -759,6 +759,19 @@ sy_fresh; sy_up sh -c 'echo more >>README.md'
 SYNC_ENV=(env DRY_RUN=1); check "sync: DRY_RUN -> pr-created decision" pr-created "$(sy_run)"; SYNC_ENV=(env)
 check "sync: ... but no branch on the origin" 0 "$(branches | wc -l)"
 
+# a long upstream backlog and long listings are cut for the body, never by a reader that closes the
+# pipe early: under pipefail that SIGPIPE (exit 141) ended the whole run before any output
+sy_fresh; cd "$T/up" || exit 1
+for i in $(seq 1 400); do git commit -q --allow-empty -m "upstream commit $i $(printf 'x%.0s' $(seq 1 150))"; done
+for i in $(seq 1 3000); do echo "fetch('https://example.invalid/$i')"; done >plug/hooks/big.ts
+git add -A; git commit -qm "many reach lines"
+check "sync: ... setup has 401 upstream commits and 3000 reach lines" "401 3000" "$(git rev-list --count HEAD ^"$(git rev-list --max-parents=0 HEAD)") $(git show HEAD:plug/hooks/big.ts | wc -l | tr -d ' ')"
+SYNC_ENV=(env DRY_RUN=1); check "sync: 400 upstream commits and 3000 hits -> no SIGPIPE, pr-created" pr-created "$(sy_run)"; SYNC_ENV=(env)
+check "sync: ... commit list cut at 100 lines plus the total" "100 1" "$(awk '/^## Upstream commits/ { s = 1; next } s && /^````$/ { f++; if (f == 2) exit; next } s && f == 1 && /^[0-9a-f]+ / { n++ } s && f == 1 && /^\.\.\. \(401 commits in total\)$/ { t++ } END { print n + 0, t + 0 }' "$T/sync.out")"
+check "sync: ... hit listing cut at 20 lines with the omission note" "20 1" "$(grep -c "^  [0-9]*:fetch('https://example.invalid/" "$T/sync.out") $(grep -c '^  \.\.\. (more lines omitted)' "$T/sync.out")"
+check "no-early-close: every head behind a pipe drains the rest" 0 "$(cat "$root/sync.sh" "$root/capability-diff.sh" | grep -E '\|[[:space:]]*\{?[[:space:]]*head([[:space:]]|$)' | grep -vcE '\{[[:space:]]*head [^;]*;[[:space:]]*cat >/dev/null;[[:space:]]*\}')"
+check "no-early-close: ... the check sees a head without the drain" 1 "$(printf '%s\n' 'x | { head -n 20; } | y' | grep -E '\|[[:space:]]*\{?[[:space:]]*head([[:space:]]|$)' | grep -vcE '\{[[:space:]]*head [^;]*;[[:space:]]*cat >/dev/null;[[:space:]]*\}')"
+
 # structure: the single push in sync.sh is the guarded one, and it refuses other refs
 check "sync: exactly one git push in sync.sh" 1 "$(grep -c 'git push' "$root/sync.sh")"
 pf=$(sed -n '/^push_sync_branch()/,/^}/p' "$root/sync.sh")

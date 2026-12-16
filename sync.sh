@@ -390,14 +390,16 @@ nfiles=$(wc -l <"$workdir/files.txt" | tr -d ' ')
   echo
   case $guard_state in
     none) echo "This fork has no \`tools/fork-guard.sh\`." ;;
-    passed) echo "Passed:"; echo; echo '````'; printf '%s\n' "$guard_out" | head -n 20 | cut -c1-200; echo '````' ;;
-    FAILED) echo "**Failed:**"; echo; echo '````'; printf '%s\n' "$guard_out" | head -n 20 | cut -c1-200; echo '````' ;;
+    passed) echo "Passed:"; echo; echo '````'; printf '%s\n' "$guard_out" | { head -n 20; cat >/dev/null; } | cut -c1-200; echo '````' ;;
+    FAILED) echo "**Failed:**"; echo; echo '````'; printf '%s\n' "$guard_out" | { head -n 20; cat >/dev/null; } | cut -c1-200; echo '````' ;;
   esac
   echo
   echo "## Upstream commits"
   echo
   echo '````'
-  git log --no-merges --format='%h %an: %s' "$base..$up" | head -n 100 | cut -c1-200
+  # git itself stops after 100 commits, one line each: a reader that closed the pipe early made
+  # git log die of SIGPIPE, and pipefail ended the whole run (exit 141)
+  git -c log.showSignature=false log -n 100 --no-merges --format='%h %an: %s' "$base..$up" | cut -c1-200
   [ "$ncommits" -le 100 ] || echo "... ($ncommits commits in total)"
   echo '````'
   echo
