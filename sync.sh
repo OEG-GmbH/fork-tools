@@ -8,7 +8,10 @@
 # Blockers (any one leaves the pull request open, title gets [auto-merge blocked]):
 #   a merge conflict (even in version lines only)      b fork-guard failed or tools/fork-guard.sh missing
 #   c invalid JSON in a changed manifest               d upstream changed .github/workflows/
-#   e the sync branch carries commits by a person      f the PR head is not the commit this run pushed
+#   e the sync branch carries commits by a person      f the PR is not the state this run checked
+#     (not OPEN, a draft, another target branch, a head that is not the pushed commit, a base
+#     branch that moved since the checks ran); a check that cannot be read blocks as well
+# A refused or queued merge fails the run. The merge is confirmed by reading the PR back.
 # Hook-text and capability findings do not block; they stay in the pull request text.
 #
 # Run from the root of the fork checkout (full history, base branch checked out).
@@ -33,9 +36,12 @@
 #   merged           the pull request was merged (pr_url set)
 #   pr-blocked       a blocker applies; the pull request stays open (pr_url set)
 #   merge-failed     gh pr merge refused (e.g. branch protection); the run fails, nothing else is tried
+#   merge-queued     gh pr merge returned but the pull request is not merged (merge queue); the run fails
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
+# shellcheck source=paths.sh
+. "$here/paths.sh"
 base_branch=${BASE:-main}
 up_branch=${BRANCH:-}
 hook_list=${HOOK_PATHS_FILE:-tools/hook-text-paths.txt}
@@ -60,10 +66,18 @@ summary() { [ -z "${GITHUB_STEP_SUMMARY:-}" ] || printf '%s\n' "$*" >>"$GITHUB_S
 blockers=()
 block() { blockers+=("**$1** $2"); }
 
-# (e) the sync branch ($1 = its remote tip) holds commits by a person that the base lacks.
+# (e) the sync branch ($1 = its remote tip) holds a commit this sync did not make: one that is
+#     neither an upstream commit nor authored AND committed by the workflow bot (a cherry-pick or
+#     an amend by a person changes the committer; a fast-forward to upstream adds only upstream
+#     commits). Returns 0 = a person's commit is there, 1 = none; a read error ends the run.
 human_edits() {
-  [ -n "$(git log --first-parent --format='%ae' "$base..$1" 2>/dev/null | grep -v -F -x "$bot_email" || true)" ] \
-    && ! git merge-base --is-ancestor "$1" "$base"
+  local out ae ce
+  out=$(git log --format='%H %ae %ce' "$1" --not "$base" "$up") || die "check failed: cannot read the commits of $1"
+  [ -n "$out" ] || return 1
+  while read -r _ ae ce; do
+    { [ "$ae" = "$bot_email" ] && [ "$ce" = "$bot_email" ]; } || return 0
+  done <<<"$out"
+  return 1
 }
 
 # (c) one of the five plugin manifests, inside plugin_paths or below a .claude-plugin/ directory.
@@ -72,25 +86,40 @@ manifest_in_scope() {
   case "/$1" in */.claude-plugin/*) return 0 ;; esac
   local p
   for p in "${paths[@]}"; do
-    p=${p#./}; p=${p%/}
-    case $p in "" | .) return 0 ;; esac
+    [ "$p" != . ] || return 0
     case $1 in "$p" | "$p"/*) return 0 ;; esac
   done
   return 1
 }
-# Manifests the merge added or changed that are not valid JSON, one per line.
-invalid_manifests() {
-  local f
+# Manifests the merge added or changed, one line each: the path when it is not exactly one JSON
+# value (empty, several values or invalid), "!<what>" when a read failed (that blocks as well).
+check_manifests() {
+  local f rc tmp=$workdir/manifest.json
+  git diff --no-renames --name-only -z --diff-filter=d "$base" HEAD >"$workdir/changed.z" \
+    || { echo "!cannot list the files changed by the merge"; return 0; }
   while IFS= read -r -d '' f; do
     manifest_in_scope "$f" || continue
-    git show "HEAD:$f" | jq empty >/dev/null 2>&1 || printf '%s\n' "$f"
-  done < <(git diff --no-renames --name-only -z --diff-filter=d "$base" HEAD)
+    git show "HEAD:$f" >"$tmp" || { echo "!cannot read $f"; continue; }
+    rc=0
+    jq -e -s 'length == 1' "$tmp" >/dev/null 2>&1 || rc=$?
+    case $rc in 0) ;; 1 | 2) printf '%s\n' "$f" ;; *) echo "!jq failed on $f (exit $rc)" ;; esac
+  done <"$workdir/changed.z"
+}
+
+# True when origin has the branch; a failed listing ends the run (it must not read as "free").
+remote_has_branch() {
+  local o
+  o=$(git ls-remote --heads origin "refs/heads/$1") || die "check failed: cannot list the branches of origin"
+  [ -n "$o" ]
 }
 
 # The one place that writes to the remote. Anything but a sync branch is refused.
 push_sync_branch() { # branch expected-remote-sha (empty = must not exist yet)
   case "$1" in upstream-sync/*) ;; *) die "refusing to push '$1': only upstream-sync/* may be written" ;; esac
-  git push "--force-with-lease=refs/heads/$1:$2" origin "+refs/heads/$1:refs/heads/$1"
+  [ "$1" != "$base_branch" ] || die "refusing to push '$1': it is the base branch"
+  # No leading plus on the refspec: it overrides the lease. The lease alone allows the rewrite
+  # of the branch we read, and only of that one.
+  git push "--force-with-lease=refs/heads/$1:$2" origin "refs/heads/$1:refs/heads/$1"
 }
 
 [[ $base_branch =~ ^[A-Za-z0-9._/-]+$ ]] || die "bad base branch name: $base_branch"
@@ -110,7 +139,7 @@ paths=()
 while IFS= read -r line; do
   line=${line#"${line%%[![:space:]]*}"}
   line=${line%"${line##*[![:space:]]}"}
-  [ -z "$line" ] || paths+=("$line")
+  [ -z "$line" ] || paths+=("$(normalize_plugin_path "$line")") || die "bad plugin_paths entry '$line' (absolute, '..', glob or empty)"
 done <<<"${PLUGIN_PATHS:-}"
 [ ${#paths[@]} -gt 0 ] || paths=(.)
 
@@ -140,9 +169,11 @@ fi
 pr_num=""
 sb=""
 if [ "$dry" != 1 ]; then
-  prs=$(gh pr list -R "$repo" --base "$base_branch" --state open --limit 100 --json number,headRefName)
-  pr_num=$(jq -r '[.[] | select(.headRefName | startswith("upstream-sync/"))][0].number // empty' <<<"$prs")
-  sb=$(jq -r '[.[] | select(.headRefName | startswith("upstream-sync/"))][0].headRefName // empty' <<<"$prs")
+  # Only a pull request from this repository, and never one whose head is the base branch itself.
+  prs=$(gh pr list -R "$repo" --base "$base_branch" --state open --limit 100 --json number,headRefName,isCrossRepository)
+  sel='[.[] | select((.headRefName | startswith("upstream-sync/")) and .isCrossRepository == false and .headRefName != $base)][0]'
+  pr_num=$(jq -r --arg base "$base_branch" "$sel.number // empty" <<<"$prs")
+  sb=$(jq -r --arg base "$base_branch" "$sel.headRefName // empty" <<<"$prs")
 fi
 remote_sha=""
 if [ -n "$sb" ]; then
@@ -163,7 +194,13 @@ if [ -n "$sb" ]; then
   fi
 else
   sb=upstream-sync/$(date -u +%F)
-  if [ "$dry" != 1 ] && [ -n "$(git ls-remote --heads origin "refs/heads/$sb")" ]; then sb=$sb-$short; fi
+  if [ "$dry" != 1 ]; then
+    first=$sb; n=1
+    while remote_has_branch "$sb"; do
+      n=$((n + 1)); [ "$n" -le 50 ] || die "no free branch name below $first"
+      sb=$first-$short; [ "$n" -eq 2 ] || sb=$sb-$n
+    done
+  fi
 fi
 
 findings=$workdir/findings.md
@@ -238,20 +275,30 @@ guard_out=""
 if git cat-file -e "$base:tools/fork-guard.sh" 2>/dev/null; then
   mkdir -p .fork-guard-run
   git show "$base:tools/fork-guard.sh" >.fork-guard-run/fork-guard.sh
-  if guard_out=$(sh .fork-guard-run/fork-guard.sh 2>&1); then guard_state=passed; else
+  chmod +x .fork-guard-run/fork-guard.sh
+  # Run it the way its shebang says (not under sh): a bash guard must not pass by accident.
+  if guard_out=$(./.fork-guard-run/fork-guard.sh 2>&1); then guard_state=passed; else
     guard_state=FAILED; nhits=$((nhits + 1))
     block b "fork-guard failed on the merged tree."
   fi
   rm -rf .fork-guard-run
+  # The copy from the pre-merge tree passes even when the merge deleted the guard itself.
+  in_result=$(git ls-tree --name-only HEAD -- tools/fork-guard.sh) || die "check failed: cannot read the merge result"
+  [ -n "$in_result" ] || block b "The merge removes \`tools/fork-guard.sh\`; a result without a guard is not merged."
 else
   block b "The fork has no \`tools/fork-guard.sh\`; a missing guard blocks, it does not pass."
 fi
 
 # (c) manifests changed by the merge must still parse (only checked when auto-merge is on)
 if [ "$auto" = 1 ]; then
-  bad_json=$(invalid_manifests)
+  bad_json=$(check_manifests)
   if [ -n "$bad_json" ]; then
-    while IFS= read -r m; do block c "Invalid JSON in \`$m\`."; done <<<"$bad_json"
+    while IFS= read -r m; do
+      case $m in
+        '!'*) block c "check failed: ${m#!}." ;;
+        *) block c "Not exactly one JSON value in \`$m\`." ;;
+      esac
+    done <<<"$bad_json"
   fi
 fi
 
@@ -347,30 +394,75 @@ else
 fi
 [ "$auto" = 1 ] || { decide "$decision" "$url"; exit 0; }
 
-# ---- auto-merge: only a pull request without blockers, only the commit this run pushed
+# ---- auto-merge: only the pull request and the commit this run checked, read back from GitHub
 [[ $pr_num =~ ^[0-9]+$ ]] || die "could not read the pull request number from '$url'"
-if [ "${#blockers[@]}" -eq 0 ]; then
-  head_now=$(gh pr view "$pr_num" -R "$repo" --json headRefOid --jq .headRefOid)
-  [ "$head_now" = "$pushed" ] || block f "The pull request head is \`${head_now:0:12}\`, not the pushed \`${pushed:0:12}\`."
-  if [ "${#blockers[@]}" -gt 0 ]; then # only (f) can have appeared here
-    printf '\n## Auto-merge blocked after the push\n\n- %s\n' "${blockers[0]}" >>"$workdir/body.md"
-    gh pr edit "$pr_num" -R "$repo" --title "$title [auto-merge blocked]" --body-file "$workdir/body.md"
-  fi
+nb_before=${#blockers[@]}
+late=()
+if state_json=$(gh pr view "$pr_num" -R "$repo" --json state,baseRefName,headRefOid,autoMergeRequest,isDraft,mergeStateStatus); then
+  pr_state=$(jq -r .state <<<"$state_json")
+  pr_base=$(jq -r .baseRefName <<<"$state_json")
+  pr_head=$(jq -r .headRefOid <<<"$state_json")
+  pr_draft=$(jq -r .isDraft <<<"$state_json")
+  pr_native=$(jq -r '.autoMergeRequest != null' <<<"$state_json")
+  [ "$pr_state" = OPEN ] || block f "The pull request is $pr_state, not OPEN."
+  [ "$pr_base" = "$base_branch" ] || block f "The pull request targets \`$pr_base\`, not \`$base_branch\`."
+  [ "$pr_head" = "$pushed" ] || block f "The pull request head is \`${pr_head:0:12}\`, not the pushed \`${pushed:0:12}\`."
+  [ "$pr_draft" = false ] || block f "The pull request is a draft."
+else
+  pr_native=false
+  block f "check failed: cannot read the pull request state."
+fi
+if base_line=$(git ls-remote origin "refs/heads/$base_branch"); then
+  base_now=${base_line%%[[:space:]]*}
+  [ "$base_now" = "$base" ] || block f "\`$base_branch\` is \`${base_now:0:12}\` on origin, not the \`${base:0:12}\` the checks ran against."
+else
+  block f "check failed: cannot read \`$base_branch\` on origin."
+fi
+# A merge GitHub was already told to do on its own would take a blocked head as well.
+if [ "$pr_native" = true ] && [ "${#blockers[@]}" -gt 0 ]; then
+  gh pr merge "$pr_num" -R "$repo" --disable-auto || die "could not disable the native auto-merge of $url"
+  still=$(gh pr view "$pr_num" -R "$repo" --json autoMergeRequest --jq '.autoMergeRequest != null')
+  [ "$still" = false ] || die "native auto-merge of $url is still set after --disable-auto"
+  late+=("GitHub's own auto-merge was set on this pull request; it has been disabled.")
+fi
+if [ "${#blockers[@]}" -gt "$nb_before" ] || [ "${#late[@]}" -gt 0 ]; then
+  extra=""
+  for x in "${blockers[@]:nb_before}" "${late[@]}"; do extra+="- $x"$'\n'; done
+  printf '\n## Auto-merge blocked after the push\n\n%s' "$extra" >>"$workdir/body.md"
+  case $title in *'[auto-merge blocked]'*) ;; *) title="$title [auto-merge blocked]" ;; esac
+  gh pr edit "$pr_num" -R "$repo" --title "$title" --body-file "$workdir/body.md"
 fi
 if [ "${#blockers[@]}" -gt 0 ]; then
   echo "Auto-merge blocked; the pull request stays open:"
-  printf -- '- %s\n' "${blockers[@]}"
+  printf -- '- %s\n' "${blockers[@]}" ${late[@]+"${late[@]}"}
   summary "Auto-merge blocked, $url stays open:"
-  summary "$(printf -- '- %s\n' "${blockers[@]}")"
+  summary "$(printf -- '- %s\n' "${blockers[@]}" ${late[@]+"${late[@]}"})"
   decide pr-blocked "$url"
   exit 0
 fi
-# No bypass flags: a refusal (branch protection, required checks) fails the run.
-if ! gh pr merge "$pr_num" -R "$repo" --merge --match-head-commit "$pushed"; then
+
+# No bypass flags: a refusal (branch protection, required checks) fails the run. Whatever gh says,
+# only the pull request read back as MERGED counts, and its commits must be in the base branch.
+mrc=0
+gh pr merge "$pr_num" -R "$repo" --merge --match-head-commit "$pushed" || mrc=$?
+after=$(gh pr view "$pr_num" -R "$repo" --json state,mergeCommit) \
+  || die "check failed: cannot read $url after the merge call (gh pr merge exit $mrc)"
+if [ "$(jq -r .state <<<"$after")" = MERGED ] && [ -n "$(jq -r '.mergeCommit.oid // empty' <<<"$after")" ]; then
+  git fetch -q origin "+refs/heads/$base_branch:refs/remotes/origin/$base_branch" || die "check failed: cannot fetch $base_branch after the merge"
+  if ! git merge-base --is-ancestor "$pushed" "refs/remotes/origin/$base_branch"; then
+    summary "$url is merged, but the pushed commits are not in \`$base_branch\` (not a merge commit?)."
+    decide merge-failed "$url"
+    die "$url is merged without preserving the upstream commits; check the merge method of the repository"
+  fi
+  echo "Merged $url (merge commit, head ${pushed:0:12})"
+  summary "Merged $url into \`$base_branch\` (merge commit, head \`${pushed:0:12}\`)."
+  decide merged "$url"
+elif [ "$mrc" -eq 0 ]; then
+  summary "$url is not merged: gh pr merge returned, but the pull request is still open (merge queue or native auto-merge)."
+  decide merge-queued "$url"
+  die "gh pr merge returned for $url but it is not merged (merge queue?); not reported as merged"
+else
   summary "Auto-merge of $url failed (gh pr merge refused); the pull request stays open."
   decide merge-failed "$url"
   die "gh pr merge refused $url (branch protection or a moved head?); nothing else was tried"
 fi
-echo "Merged $url (merge commit, head ${pushed:0:12})"
-summary "Merged $url into \`$base_branch\` (merge commit, head \`${pushed:0:12}\`)."
-decide merged "$url"

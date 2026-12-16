@@ -58,17 +58,25 @@ base branch **only if none of these blockers applies**:
 | | Blocker | Check |
 |---|---|---|
 | a | merge conflict, also when only version lines conflict | the merge itself |
-| b | `fork-guard` failed on the merged tree, **or** the fork has no `tools/fork-guard.sh` (a missing guard blocks, it does not pass) | `tools/fork-guard.sh` from the pre-merge tree |
-| c | a plugin manifest changed by the merge is not valid JSON: `plugin.json`, `marketplace.json`, `hooks.json`, `.mcp.json`, `package.json` inside `plugin_paths` or below any `.claude-plugin/` directory | `jq empty` on each added or changed file of the merge result |
+| b | `fork-guard` failed on the merged tree, **or** the fork has no `tools/fork-guard.sh`, **or** the merge removes it (a missing guard blocks, it does not pass) | `tools/fork-guard.sh` from the pre-merge tree, run the way its shebang says (not under `sh`) |
+| c | a plugin manifest changed by the merge is not exactly one JSON value (empty, several values or invalid): `plugin.json`, `marketplace.json`, `hooks.json`, `.mcp.json`, `package.json` inside `plugin_paths` or below any `.claude-plugin/` directory | `jq -e -s 'length == 1'` on each added or changed file of the merge result |
 | d | upstream changed files below `.github/workflows/` (they are withheld from the branch) | the withhold step |
-| e | the sync branch carries commits by a person (the existing "left alone" case) | commit authors since the base |
-| f | the head of the pull request is not exactly the commit this run pushed | `gh pr view --json headRefOid` against the pushed SHA, and `--match-head-commit` on the merge |
+| e | the sync branch carries a commit that is neither an upstream commit nor authored **and** committed by the workflow bot (the existing "left alone" case; a cherry-pick or amend by a person changes the committer) | `git log` of the branch minus the base and the fetched upstream |
+| f | the pull request is not the state this run checked: not `OPEN`, a draft, another target branch, a head that is not the pushed commit, or a base branch that moved on origin since the checks ran | `gh pr view --json state,baseRefName,headRefOid,isDraft,...` and `git ls-remote origin <base>` right before the merge, plus `--match-head-commit` on the merge |
+
+Every check fails closed: a `git`, `jq` or `gh` call that cannot be read is not "nothing found". Before any
+write it ends the run (`check failed: ...`); after the pull request exists it is a blocker with the same text.
+If GitHub's own auto-merge is set on a pull request that has a blocker, the run disables it (`gh pr merge --disable-auto`)
+and says so in the text.
 
 Hook-text and capability findings do **not** block; they stay in the pull request text.
 
 - The merge is `gh pr merge <n> --merge --match-head-commit <sha>`: a merge commit, never squash or
   rebase, so the upstream commit SHAs survive. No bypass flag is used. If GitHub refuses (branch
-  protection, required checks), the run fails with that message and nothing else is tried.
+  protection, required checks), the run fails with that message and nothing else is tried. Afterwards the
+  pull request is read back: only `MERGED` with a merge commit whose parents hold the pushed head counts as merged.
+  A call that returns while the pull request is still open (merge queue) ends the run red with the decision
+  `merge-queued`; a call that failed but whose pull request reads back as merged counts as merged.
 - A blocked pull request stays open; its title gets `[auto-merge blocked]` and its text lists the
   blockers. The same goes to the job summary (`GITHUB_STEP_SUMMARY`). The decision output is `merged`,
   `pr-blocked` or `merge-failed` (instead of `pr-created` / `pr-updated`). Blocker e leaves the pull
@@ -83,6 +91,17 @@ Limits of auto-merge:
   landing on the base branch unreviewed. It does **not** judge what upstream changed: a malicious
   upstream passes this gate. What runs on hosts has to be covered downstream (a separate pin with its own check).
 - Only manifests the merge added or changed are parsed; an already broken manifest that upstream does not touch is not reported.
+- `plugin_paths` entries are normalised by one function (`paths.sh`, used by the capability scan and the manifest check):
+  `plug/.`, `./plug//` and `plug/` mean `plug`. Absolute paths, `..`, glob characters and a leading `:` fail the run.
+- Race: the checks and the merge are not one atomic step. `--match-head-commit` pins the head, but GitHub merges
+  into the base branch as it is at that moment; a commit that lands on the base between the last read and the merge is
+  merged with the sync (for example two changes that are fine alone and break the fork patch together). The window is
+  seconds; a required status check on the base branch closes it.
+- Commit identities are not authenticated: a person who sets the bot's name and email as author and committer is read as the bot.
+  Commits are not required to be signed. The rule only keeps honest edits of the sync branch from being overwritten.
+- If upstream rewrites its history, commits of the old upstream are no longer upstream commits: the sync branch then reads as
+  edited by a person and is left alone (decision `pr-human-edits`).
+- With `auto_merge: false` (and for a `pr-unchanged` pull request) the script does not look at GitHub's own auto-merge setting.
 - An open pull request that already carries upstream and the base (`pr-unchanged`) is not merged by that
   run, because its head was not pushed by it (blocker f). It is merged on the next run with a newer upstream,
   or by a person. The same holds for a pull request whose merge was refused.
