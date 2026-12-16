@@ -39,9 +39,11 @@
 #   pr-blocked       a blocker applies; the pull request stays open (pr_url set)
 #   merge-failed     gh pr merge refused (e.g. branch protection); the run fails, nothing else is tried
 #   merge-queued     gh pr merge returned but the pull request is still open (merge queue); the run fails
-#   merged-unexpected the merge commit's parents are not [checked base, pushed head]; the run fails
+#   merged-unexpected the merge commit's parents are not [checked base, pushed head], or it is not in the
+#                    freshly fetched base branch; the run fails
 #   already-merged / pr-closed   the pull request was merged / closed by somebody else; the run fails
-#   check-failed     the state of the pull request could not be read after the push; the run fails
+#   check-failed     a check could not be made (the repository's allow_auto_merge setting, read before any write;
+#                    the pull request state after the push; the merge commit after the merge); the run fails
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -178,6 +180,18 @@ if git merge-base --is-ancestor "$up" "$base"; then
   summary "Nothing new upstream (\`$short\`)."
   decide nothing
   exit 0
+fi
+
+# GitHub's own auto-merge would merge a head on its own, also one this run found blocked. With
+# AUTO_MERGE the repository setting must be exactly `false`, and it is read before anything is
+# sent to the origin or edited; true, empty or unreadable ends the run.
+if [ "$auto" = 1 ] && [ "$dry" != 1 ]; then
+  allow_auto=$(gh api "repos/$repo" --jq .allow_auto_merge) || allow_auto="(unreadable)"
+  if [ "$allow_auto" != false ]; then
+    summary "check failed: the repository setting allow_auto_merge is \`$allow_auto\`, it must be \`false\` for AUTO_MERGE; nothing was written."
+    decide check-failed
+    die "check failed: repository setting allow_auto_merge is '$allow_auto', must be false for AUTO_MERGE (nothing written)"
+  fi
 fi
 
 # An open sync pull request is updated, otherwise a new branch is cut.
@@ -447,12 +461,6 @@ if base_line=$(git ls-remote origin "refs/heads/$base_branch"); then
 else
   block f "check failed: cannot read \`$base_branch\` on origin."
 fi
-# GitHub's own auto-merge would merge a head on its own; it must be off for the repository.
-if allow_auto=$(gh api "repos/$repo" --jq .allow_auto_merge); then
-  [ "$allow_auto" = false ] || block f "Native auto-merge is enabled or unreadable (repository setting allow_auto_merge is \`$allow_auto\`)."
-else
-  block f "Native auto-merge is enabled or unreadable (cannot read the repository setting allow_auto_merge)."
-fi
 if [ "${#blockers[@]}" -gt "$nb_before" ]; then
   extra=""
   for x in "${blockers[@]:nb_before}"; do extra+="- $x"$'\n'; done
@@ -479,16 +487,30 @@ after=$(gh pr view "$pr_num" -R "$repo" --json state,mergeCommit) \
 state_after=$(jq -r .state <<<"$after")
 merge_oid=$(jq -r '.mergeCommit.oid // empty' <<<"$after")
 if [ "$state_after" = MERGED ] && [ -n "$merge_oid" ]; then
-  parents=""
-  if git fetch -q origin "+refs/heads/$base_branch:refs/remotes/origin/$base_branch" && parents=$(git rev-list --parents -n1 "$merge_oid"); then
-    parents=${parents#"$merge_oid"}; parents=${parents# }
-  else
-    parents="(unreadable)"
+  # A read error here is no verdict on the merge: it is check-failed, not merged-unexpected.
+  if ! git fetch -q origin "+refs/heads/$base_branch:refs/remotes/origin/$base_branch" \
+    || ! parents=$(git rev-list --parents -n1 "$merge_oid"); then
+    summary "$url is merged (merge commit \`${merge_oid:0:12}\`), but this run could not verify it against \`$base_branch\` on origin."
+    decide check-failed "$url"
+    die "check failed: cannot fetch $base_branch or read the merge commit of $url (the pull request is merged)"
   fi
+  parents=${parents#"$merge_oid"}; parents=${parents# }
   if [ "$parents" != "$base $pushed" ]; then
     summary "$url is merged, but its merge commit \`${merge_oid:0:12}\` has the parents \`$parents\`; expected \`$base $pushed\` (checked base, pushed head)."
     decide merged-unexpected "$url"
     die "$url is merged with unexpected parents: [$parents], expected [$base $pushed]"
+  fi
+  # The commit object may be known locally without being in the branch that was just fetched.
+  anc=0
+  git merge-base --is-ancestor "$merge_oid" "refs/remotes/origin/$base_branch" || anc=$?
+  if [ "$anc" -eq 1 ]; then
+    summary "$url is merged, but its merge commit \`${merge_oid:0:12}\` is not in \`$base_branch\` on origin."
+    decide merged-unexpected "$url"
+    die "$url is merged, but merge commit $merge_oid is not in $base_branch on origin"
+  elif [ "$anc" -ne 0 ]; then
+    summary "$url is merged, but this run could not check its merge commit against \`$base_branch\` on origin."
+    decide check-failed "$url"
+    die "check failed: cannot check whether merge commit $merge_oid is in $base_branch"
   fi
   echo "Merged $url (merge commit ${merge_oid:0:12}, head ${pushed:0:12})"
   summary "Merged $url into \`$base_branch\` (merge commit \`${merge_oid:0:12}\`, parents \`${base:0:12}\` and \`${pushed:0:12}\`)."

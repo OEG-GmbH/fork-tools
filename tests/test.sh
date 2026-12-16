@@ -138,7 +138,7 @@ cat >"$T/stub/gh" <<'STUB'
 # gh stub. State lives in $STUB_DIR (prs.json, pr.head, pr.base, merged, am.off); the knobs are
 # STUB_* variables: MOVE_HEAD, MOVE_BASE, RETARGET, DRAFT, STATE, ALLOW_AUTO, API_FAIL (read side);
 # VIEW_FAIL (state read fails); MERGE_FAIL, MERGE_QUEUE, MERGE_LOST, MERGE_SQUASH, MERGE_MOVE_BASE,
-# AFTER_STATE (merge side).
+# AFTER_STATE, MERGE_RESET_BASE (merge side).
 d=$STUB_DIR
 echo "$*" >>"$d/calls.log"
 title=""; head=""; base=main
@@ -185,6 +185,11 @@ case "$1 $2" in
       git -C "$d/mg" merge -q --no-ff -m "Merge pull request #1" "origin/$br"
     fi && git -C "$d/mg" push -q origin HEAD:main || { echo "stub gh: merge failed" >&2; exit 1; }
     git -C "$d/mg" rev-parse HEAD >"$d/merged"
+    if [ "${STUB_MERGE_RESET_BASE:-0}" = 1 ]; then
+      # the merge commit stays known to the caller's clone (as through a tag) but leaves the branch
+      git fetch -q "$d/mg" HEAD && git -C "$d/mg" push -q -f origin HEAD~1:refs/heads/main \
+        || { echo "stub gh: could not reset main" >&2; exit 1; }
+    fi
     echo '[]' >"$d/prs.json"
     [ "${STUB_MERGE_LOST:-0}" != 1 ] || { echo "stub gh: connection reset after the merge" >&2; exit 1; } ;;
   "pr create" | "pr edit")
@@ -202,11 +207,16 @@ case "$1 $2" in
 esac
 STUB
 chmod +x "$T/stub/gh"
-# git shim: STUB_GIT_FAIL=<text> makes every git call whose arguments contain <text> fail (exit 128)
+# git shim: STUB_GIT_FAIL=<text> makes every git call whose arguments contain <text> fail (exit 128);
+# STUB_GIT_FAIL_GLOB=<pattern> does the same for a shell glob pattern over the arguments
 cat >"$T/stub/git" <<'SHIM'
 #!/usr/bin/env bash
 if [ -n "${STUB_GIT_FAIL:-}" ]; then
   case "$*" in *"$STUB_GIT_FAIL"*) echo "stub git: injected failure for: $*" >&2; exit 128 ;; esac
+fi
+if [ -n "${STUB_GIT_FAIL_GLOB:-}" ]; then
+  # shellcheck disable=SC2254
+  case "$*" in $STUB_GIT_FAIL_GLOB) echo "stub git: injected failure for: $*" >&2; exit 128 ;; esac
 fi
 exec "$REAL_GIT" "$@"
 SHIM
@@ -640,15 +650,29 @@ for st in MERGED CLOSED; do
   check "am B: ... decision $want" "$want" "$(sed -n 's/^DECISION=//p' "$T/sync.out")"
   check "am B: ... no merge call" 0 "$(merges)"
 done
-# GitHub's own auto-merge is a repository setting: only an exact "false" lets the run merge
+# GitHub's own auto-merge is a repository setting: only an exact "false" lets the run go on, and it
+# is read before anything is pushed or edited
+nothing_written() { check "$1: ... no branch, no pr create/edit, no merge" 000 "$(branches | wc -l)$(grep -c 'pr create\|pr edit' "$STUB_DIR/calls.log")$(merges)"; }
 for v in true null ''; do
   SYNC_ENV=(env AUTO_MERGE=1 "STUB_ALLOW_AUTO=$v"); sy_fresh; sy_up sh -c 'echo more >>README.md'
-  check "am B: allow_auto_merge='$v' -> pr-blocked" pr-blocked "$(sy_run)"; main_same "am B: allow_auto_merge '$v'"
-  check "am B: ... no merge call" 0 "$(merges)"
-  check "am B: ... body names the setting" yes "$(body_has 'Native auto-merge is enabled or unreadable')"
+  check "am B: allow_auto_merge='$v' -> run fails (rc1)" rc1 "$(sy_run)"; main_same "am B: allow_auto_merge '$v'"
+  check "am B: ... decision check-failed" check-failed "$(sed -n 's/^DECISION=//p' "$T/sync.out")"
+  check "am B: ... says check failed" yes "$(grep -q 'check failed: repository setting allow_auto_merge' "$T/sync.out" && echo yes || echo no)"
+  nothing_written "am B: allow_auto_merge '$v'"
 done
 SYNC_ENV=(env AUTO_MERGE=1 STUB_API_FAIL=1); sy_fresh; sy_up sh -c 'echo more >>README.md'
-check "am B: allow_auto_merge unreadable -> pr-blocked" pr-blocked "$(sy_run)"; check "am B: ... no merge call" 0 "$(merges)"
+check "am B: allow_auto_merge unreadable -> run fails (rc1)" rc1 "$(sy_run)"; nothing_written "am B: allow_auto_merge unreadable"
+check "am B: ... decision check-failed" check-failed "$(sed -n 's/^DECISION=//p' "$T/sync.out")"
+# an existing sync pull request is not edited and its branch not moved either
+SYNC_ENV=(env); sy_fresh; sy_up sh -c 'echo one >>README.md'
+check "am B: existing pr: first run creates" pr-created "$(sy_run)"; b1=$(branches); sha1=$(git -C "$T/origin.git" rev-parse "$b1")
+sy_up sh -c 'echo two >>README.md'; SYNC_ENV=(env AUTO_MERGE=1 STUB_ALLOW_AUTO=true)
+check "am B: existing pr, allow_auto_merge=true -> run fails (rc1)" rc1 "$(sy_run)"
+check "am B: ... branch not moved" "$sha1" "$(git -C "$T/origin.git" rev-parse "$b1")"
+check "am B: ... pr not edited" 0 "$(grep -c 'pr edit' "$STUB_DIR/calls.log")"
+# a dry run writes nothing, so it does not need the setting
+SYNC_ENV=(env AUTO_MERGE=1 DRY_RUN=1 STUB_API_FAIL=1); sy_fresh; sy_up sh -c 'echo more >>README.md'
+check "am B: dry run does not read the setting" pr-created "$(sy_run)"
 SYNC_ENV=(env AUTO_MERGE=1 STUB_ALLOW_AUTO=false); sy_fresh; sy_up sh -c 'echo more >>README.md'
 check "am B: allow_auto_merge=false -> merged" merged "$(sy_run)"
 # a queued merge is not a merge; a merge whose answer was lost is read back
@@ -665,7 +689,27 @@ check "am B: ... the summary names expected and actual parents" yes "$(grep -q '
 SYNC_ENV=(env AUTO_MERGE=1 STUB_MERGE_MOVE_BASE=1); sy_fresh; sy_up sh -c 'echo more >>README.md'
 check "am B: base moved right before the merge -> run fails (rc1)" rc1 "$(sy_run)"
 check "am B: ... decision merged-unexpected" merged-unexpected "$(sed -n 's/^DECISION=//p' "$T/sync.out")"
-check "am B: ... both SHAs in the output" yes "$(grep -c 'unexpected parents: \[' "$T/sync.out" | awk '{print ($1 > 0) ? "yes" : "no"}')"
+pushed_sha=$(git -C "$T/origin.git" rev-parse "$(branches | head -n1)")
+check "am B: ... both SHAs (actual and expected parents) in the output" yes \
+  "$(grep -Eq "unexpected parents: \[[0-9a-f]{40} $pushed_sha\], expected \[[0-9a-f]{40} $pushed_sha\]" "$T/sync.out" && echo yes || echo no)"
+check "am B: ... actual and expected base differ" yes \
+  "$(grep -E 'unexpected parents' "$T/sync.out" | sed -E 's/.*parents: \[([0-9a-f]{40}) .*expected \[([0-9a-f]{40}) .*/\1 \2/' | awk '{print ($1 != $2 && length($1) == 40) ? "yes" : "no"}')"
+# the merge commit is known locally and has the expected parents, but it is not in the branch on the origin
+SYNC_ENV=(env AUTO_MERGE=1 STUB_MERGE_RESET_BASE=1); sy_fresh; sy_up sh -c 'echo more >>README.md'
+check "am B: merge commit not in the base branch on origin -> run fails (rc1)" rc1 "$(sy_run)"
+check "am B: ... decision merged-unexpected" merged-unexpected "$(sed -n 's/^DECISION=//p' "$T/sync.out")"
+check "am B: ... says it is not in the branch" yes "$(grep -q 'is not in main on origin' "$T/sync.out" && echo yes || echo no)"
+# a read error after the merge is no verdict on the merge
+SYNC_ENV=(env AUTO_MERGE=1 'STUB_GIT_FAIL=fetch -q origin +refs/heads/main'); sy_fresh; sy_up sh -c 'echo more >>README.md'
+check "am B: fetch after the merge fails -> run fails (rc1)" rc1 "$(sy_run)"
+check "am B: ... decision check-failed, not merged-unexpected" check-failed "$(sed -n 's/^DECISION=//p' "$T/sync.out")"
+check "am B: ... the merge call happened once" 1 "$(merges)"
+SYNC_ENV=(env AUTO_MERGE=1 'STUB_GIT_FAIL=rev-list --parents'); sy_fresh; sy_up sh -c 'echo more >>README.md'
+check "am B: reading the merge commit fails -> run fails (rc1)" rc1 "$(sy_run)"
+check "am B: ... decision check-failed" check-failed "$(sed -n 's/^DECISION=//p' "$T/sync.out")"
+SYNC_ENV=(env AUTO_MERGE=1 'STUB_GIT_FAIL_GLOB=*--is-ancestor*refs/remotes/origin/main'); sy_fresh; sy_up sh -c 'echo more >>README.md'
+check "am B: ancestor check errors -> run fails (rc1)" rc1 "$(sy_run)"
+check "am B: ... decision check-failed" check-failed "$(sed -n 's/^DECISION=//p' "$T/sync.out")"
 # queued only when the pull request is open; closed or merged without a commit is a failed merge
 SYNC_ENV=(env AUTO_MERGE=1 STUB_MERGE_QUEUE=1 STUB_AFTER_STATE=CLOSED); sy_fresh; sy_up sh -c 'echo more >>README.md'
 check "am B: call returns, pr reads CLOSED -> run fails (rc1)" rc1 "$(sy_run)"
