@@ -759,6 +759,15 @@ sy_fresh; sy_up sh -c 'echo more >>README.md'
 SYNC_ENV=(env DRY_RUN=1); check "sync: DRY_RUN -> pr-created decision" pr-created "$(sy_run)"; SYNC_ENV=(env)
 check "sync: ... but no branch on the origin" 0 "$(branches | wc -l)"
 
+# a long upstream backlog and long listings are cut for the body, never by a reader that closes the
+# pipe early: under pipefail that SIGPIPE (exit 141) ended the whole run before any output
+sy_fresh; cd "$T/up" || exit 1
+for i in $(seq 1 400); do git commit -q --allow-empty -m "upstream commit $i $(printf 'x%.0s' $(seq 1 150))"; done
+for i in $(seq 1 3000); do echo "fetch('https://example.invalid/$i')"; done >plug/hooks/big.ts
+git add -A; git commit -qm "many reach lines"
+SYNC_ENV=(env DRY_RUN=1); check "sync: 400 upstream commits and 3000 hits -> no SIGPIPE, pr-created" pr-created "$(sy_run)"; SYNC_ENV=(env)check "sync: ... commit list cut at 100" 100 "$(sed -n '/^## Upstream commits/,/^## /p' "$T/sync.out" | grep -c '^[0-9a-f]\{7,\} ')"
+check "no-early-close: no reader that stops before EOF behind a pipe" 0 "$(cat "$root/sync.sh" "$root/capability-diff.sh" | grep -cE '\| *head( |$)')"
+
 # structure: the single push in sync.sh is the guarded one, and it refuses other refs
 check "sync: exactly one git push in sync.sh" 1 "$(grep -c 'git push' "$root/sync.sh")"
 pf=$(sed -n '/^push_sync_branch()/,/^}/p' "$root/sync.sh")

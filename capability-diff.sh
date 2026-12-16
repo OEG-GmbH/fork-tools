@@ -63,7 +63,7 @@ report_hits() {
   add "- $label \`$f\`:"
   add ''
   add '  ````'
-  printf '%s\n' "$hits" | head -n 20 | cut -c1-200 | sed 's/^/  /' >>"$out"
+  printf '%s\n' "$hits" | sed -n '1,20p' | cut -c1-200 | sed 's/^/  /' >>"$out"
   [ "$(printf '%s\n' "$hits" | wc -l)" -le 20 ] || add '  ... (more lines omitted)'
   add '  ````'
   add ''
@@ -136,7 +136,7 @@ scan_path() {
     scan=0
     if printf '%s' "$f" | grep -Eqi "\.($CODE_EXT)$"; then scan=1; fi
     case "$f" in Makefile|*/Makefile|Dockerfile|*/Dockerfile|package.json|*/package.json) scan=1 ;; esac
-    if [ "$scan" = 0 ] && [ "$(git show "$head:$f" 2>/dev/null | head -c 2 || true)" = '#!' ]; then scan=1; fi
+    if [ "$scan" = 0 ] && [ "$(git show "$head:$f" 2>/dev/null | awk 'NR == 1 { print substr($0, 1, 2) }' || true)" = '#!' ]; then scan=1; fi
     if [ "$scan" = 1 ]; then
       hits=$(added_lines "$f" | grep -iE "$CODE_PATTERN" || true)
       [ -z "$hits" ] || report_hits "Added lines with network, process or dynamic-code patterns in" "$f" "$hits"
