@@ -9,6 +9,8 @@
 set -euo pipefail
 
 die() { echo "capability-diff: $*" >&2; exit 2; }
+# shellcheck source=paths.sh
+. "$(cd "$(dirname "$0")" && pwd)/paths.sh"
 
 [ $# -ge 3 ] || die "usage: capability-diff.sh <base> <head> <plugin_path>..."
 base=$1
@@ -69,8 +71,7 @@ report_hits() {
 
 scan_path() {
   local p=$1 oldmode newmode f st b h hits scan a d
-  case "$p" in /*|*..*|'') die "bad plugin_path: $p" ;; esac
-  p=${p%/}
+  p=$(normalize_plugin_path "$p") || die "bad plugin_path: $p"
   [ -n "$(git ls-tree -r --name-only "$base" -- "$p")$(git ls-tree -r --name-only "$head" -- "$p")" ] \
     || die "plugin_path '$p' exists in neither $base nor $head"
 
