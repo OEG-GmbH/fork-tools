@@ -6,7 +6,7 @@
 # blocker applies, and only through `gh pr merge --merge --match-head-commit <pushed sha>`
 # (a merge commit, so the upstream SHAs survive). It still pushes nothing but upstream-sync/*.
 # Blockers (any one leaves the pull request open, title gets [auto-merge blocked]):
-#   a merge conflict (even in version lines only)      b fork-guard failed or tools/fork-guard.sh missing
+#   a merge conflict (even in version lines only)      b fork-guard failed, missing or changed by upstream
 #   c invalid JSON in a changed manifest               d upstream changed .github/workflows/
 #   e the sync branch carries commits by a person      f the PR is not the state this run checked
 #     (a draft, another target branch, a head that is not the pushed commit, a base branch that
@@ -306,19 +306,34 @@ if [ "$pre_kind" = other ]; then
   guard_state=FAILED; nhits=$((nhits + 1)); guard_out="tools/fork-guard.sh in $base_branch is not a regular file"
   block b "\`tools/fork-guard.sh\` in \`$base_branch\` is not a regular file (directory, symlink or submodule)."
 elif [ "$pre_kind" = file ]; then
-  mkdir -p .fork-guard-run
-  git show "$base:tools/fork-guard.sh" >.fork-guard-run/fork-guard.sh
-  chmod +x .fork-guard-run/fork-guard.sh
+  # The guard gets no way to write: it runs in an export of the merged tree (no .git, so no
+  # credentials from the checkout step) with an empty environment (no GH_TOKEN) and an empty HOME.
+  gdir="$workdir/guard-tree"
+  mkdir -p "$gdir/.fork-guard-run" "$gdir/home"
+  git archive HEAD | tar -x -C "$gdir" || die "check failed: cannot export the merged tree for the guard"
+  git show "$base:tools/fork-guard.sh" >"$gdir/.fork-guard-run/fork-guard.sh"
+  chmod +x "$gdir/.fork-guard-run/fork-guard.sh"
   # Run it the way its shebang says (not under sh): a bash guard must not pass by accident.
-  if guard_out=$(./.fork-guard-run/fork-guard.sh 2>&1); then guard_state=passed; else
+  if guard_out=$(cd "$gdir" && env -i PATH="$PATH" HOME="$gdir/home" LANG=C.UTF-8 GIT_CONFIG_NOSYSTEM=1 \
+    ./.fork-guard-run/fork-guard.sh 2>&1); then guard_state=passed; else
     guard_state=FAILED; nhits=$((nhits + 1))
     block b "fork-guard failed on the merged tree."
   fi
-  rm -rf .fork-guard-run
+  rm -rf "$gdir"
   # The copy from the pre-merge tree passes even when the merge deleted the guard itself.
   post_kind=$(guard_kind HEAD)
   [ "$post_kind" != none ] || block b "The merge removes \`tools/fork-guard.sh\`; a result without a guard is not merged."
   [ "$post_kind" != other ] || block b "The merge turns \`tools/fork-guard.sh\` into something other than a regular file."
+  # A changed guard (content, mode or deletion) is a change of the checker itself: a person looks at it.
+  grc=0
+  git diff --quiet --no-renames "$base" HEAD -- tools/fork-guard.sh || grc=$?
+  case $grc in
+    0) ;;
+    1) block b "fork-guard changed by upstream: \`tools/fork-guard.sh\` differs between \`$base_branch\` and the merge result."
+       note "- **Upstream changed \`tools/fork-guard.sh\`** (content, mode or deletion); the guard that ran is the one from \`$base_branch\`."
+       nhits=$((nhits + 1)) ;;
+    *) die "check failed: cannot compare tools/fork-guard.sh between $base_branch and the merge result" ;;
+  esac
 else
   block b "The fork has no \`tools/fork-guard.sh\`; a missing guard blocks, it does not pass."
 fi

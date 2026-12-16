@@ -20,7 +20,7 @@ fork (schedule daily, plus `workflow_dispatch`). `sync.sh` does the work:
 
 The pull request text lists the upstream commits, the changed files, the guardrail findings and the
 result of the fork's `tools/fork-guard.sh` on the merged tree (taken from the pre-merge tree, so a
-merge cannot swap the checker). Changes to `.github/workflows/` are left out of the branch (the
+merge cannot swap the checker; with `auto_merge: true` a merge that changes `tools/fork-guard.sh` at all is blocked, see blocker b). Changes to `.github/workflows/` are left out of the branch (the
 workflow token may not push them) and listed.
 
 ## Guardrails (they report; with `auto_merge: true` some of them also block the merge)
@@ -58,7 +58,7 @@ base branch **only if none of these blockers applies**:
 | | Blocker | Check |
 |---|---|---|
 | a | merge conflict, also when only version lines conflict | the merge itself |
-| b | `fork-guard` failed on the merged tree, **or** the fork has no `tools/fork-guard.sh`, **or** the merge removes it (a missing guard blocks, it does not pass) | `tools/fork-guard.sh` from the pre-merge tree, run the way its shebang says (not under `sh`) |
+| b | `fork-guard` failed on the merged tree, **or** the fork has no `tools/fork-guard.sh`, **or** the merge removes it (a missing guard blocks, it does not pass), **or** the merge changes it in any way (content, mode, deletion; `git diff --quiet --no-renames <base> <result> -- tools/fork-guard.sh`; a failing diff is `check failed`) | `tools/fork-guard.sh` from the pre-merge tree, run the way its shebang says (not under `sh`), in an export of the merged tree without `.git`, with an empty environment (no `GH_TOKEN`) and an empty `HOME` |
 | c | a plugin manifest changed by the merge is not exactly one JSON value (empty, several values or invalid): `plugin.json`, `marketplace.json`, `hooks.json`, `.mcp.json`, `package.json` inside `plugin_paths` or below any `.claude-plugin/` directory | `jq -e -s 'length == 1'` on each added or changed file of the merge result |
 | d | upstream changed files below `.github/workflows/` (they are withheld from the branch) | the withhold step |
 | e | the sync branch carries a commit that is neither an upstream commit nor authored **and** committed by the workflow bot (the existing "left alone" case; a cherry-pick or amend by a person changes the committer) | `git log` of the branch minus the base and the fetched upstream |

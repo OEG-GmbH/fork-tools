@@ -616,6 +616,44 @@ sy_up sh -c 'echo more >>README.md'
 check "am G: the pre-merge guard is a symlink -> pr-blocked" pr-blocked "$(sy_run)"; am_blocked "am G: pre-merge guard symlink" b
 check "am G: ... body says so" yes "$(body_has 'is not a regular file')"
 
+# G: a merge that changes the guard at all is blocked, the guard that ran is the one from the base
+guard_ff() { sy_fresh; cd "$T/up" && git fetch -q "$T/origin.git" main && git merge -q --ff-only FETCH_HEAD; }
+guard_ff; sy_up sh -c 'echo "# upstream edit" >>tools/fork-guard.sh'
+check "am G: upstream edits the guard (content) -> pr-blocked" pr-blocked "$(sy_run)"; am_blocked "am G: guard content" b
+check "am G: ... body says the guard was changed" yes "$(body_has 'fork-guard changed by upstream')"
+guard_ff; sy_up chmod +x tools/fork-guard.sh
+check "am G: upstream changes the guard's mode -> pr-blocked" pr-blocked "$(sy_run)"; am_blocked "am G: guard mode" b
+check "am G: ... body says the guard was changed" yes "$(body_has 'fork-guard changed by upstream')"
+guard_ff; sy_up sh -c 'echo more >>README.md'
+check "am G: upstream leaves the guard alone -> merged" merged "$(sy_run)"
+guard_ff; sy_up sh -c 'echo "# upstream edit" >>tools/fork-guard.sh'
+SYNC_ENV=(env); check "sync: guard change without auto-merge -> pr-created" pr-created "$(sy_run)"
+check "sync: ... body notes the changed guard" yes "$(body_has 'Upstream changed `tools/fork-guard.sh`')"
+SYNC_ENV=(env AUTO_MERGE=1)
+guard_ff; sy_up sh -c 'echo "# upstream edit" >>tools/fork-guard.sh'
+SYNC_ENV=(env AUTO_MERGE=1 'STUB_GIT_FAIL=diff --quiet --no-renames'); check "am G: comparing the guard fails -> run fails (rc1)" rc1 "$(sy_run)"; main_same "am G: compare fails"
+check "am G: ... says check failed, nothing written" yes "$(grep -q 'check failed: cannot compare tools/fork-guard.sh' "$T/sync.out" && [ "$(branches | wc -l)" -eq 0 ] && echo yes || echo no)"
+SYNC_ENV=(env AUTO_MERGE=1)
+
+# G: the guard runs without a way to write: no token in its environment, no .git in its tree
+guard_with() { # label script-body: a fork guard that fails with a message when its sandbox leaks
+  sy_fresh; cd "$T/fork" || exit 1
+  printf '#!/bin/sh\nset -eu\ncd "$(dirname "$0")/.."\n%s\necho "fork-guard: ok"\n' "$2" >tools/fork-guard.sh
+  git add -A; git commit -qm "sandbox probe guard"; git push -q origin HEAD:main
+  sy_up sh -c 'echo more >>README.md'
+}
+SYNC_ENV=(env AUTO_MERGE=1 GH_TOKEN=probe-gh GITHUB_TOKEN=probe-github ACTIONS_RUNTIME_TOKEN=probe-rt)
+guard_with env '[ -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}${ACTIONS_RUNTIME_TOKEN:-}" ] || { echo "guard sees a token" >&2; exit 1; }'
+check "am G: the guard does not see GH_TOKEN, GITHUB_TOKEN or ACTIONS_*" merged "$(sy_run)"
+guard_with env '[ "$(env | grep -c "probe-")" -eq 0 ] || { echo "guard sees a token" >&2; exit 1; }
+[ "$(printenv | wc -l)" -lt 12 ] || { echo "guard sees a large environment" >&2; exit 1; }'
+check "am G: ... and only a small environment" merged "$(sy_run)"
+guard_with tree '[ ! -e .git ] || { echo "guard sees .git" >&2; exit 1; }
+[ -e plug/hooks/a.ts ] || { echo "guard sees no merged tree" >&2; exit 1; }
+grep -q "^more" README.md || { echo "guard does not see the merged README" >&2; exit 1; }'
+check "am G: the guard runs in the merged tree without .git" merged "$(sy_run)"
+SYNC_ENV=(env AUTO_MERGE=1)
+
 # B: the merge is bound to the state that was checked, and only a read-back MERGED counts
 bound() { # label env-assignment
   SYNC_ENV=(env AUTO_MERGE=1 "$2"); sy_fresh; sy_up sh -c 'echo more >>README.md'
