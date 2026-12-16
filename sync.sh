@@ -397,9 +397,9 @@ nfiles=$(wc -l <"$workdir/files.txt" | tr -d ' ')
   echo "## Upstream commits"
   echo
   echo '````'
-  # head stops after 100 lines and cat drains the rest: a reader that closed early made git log die
-  # of SIGPIPE, and pipefail ended the whole run (exit 141)
-  git log --no-merges --format='%h %an: %s' "$base..$up" | { head -n 100; cat >/dev/null; } | cut -c1-200
+  # git itself stops after 100 commits, one line each: a reader that closed the pipe early made
+  # git log die of SIGPIPE, and pipefail ended the whole run (exit 141)
+  git -c log.showSignature=false log -n 100 --no-merges --format='%h %an: %s' "$base..$up" | cut -c1-200
   [ "$ncommits" -le 100 ] || echo "... ($ncommits commits in total)"
   echo '````'
   echo
