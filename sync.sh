@@ -1,7 +1,15 @@
 #!/usr/bin/env bash
-# sync.sh - proposes the upstream default branch to a fork as a pull request. It never
-# merges and never pushes to the fork's base branch: the only ref it writes is
+# sync.sh - proposes the upstream default branch to a fork as a pull request. By default it
+# never merges: it never pushes to the fork's base branch, the only ref it writes is
 # upstream-sync/<date>, and a person merges the pull request.
+# With AUTO_MERGE=1 (opt-in per fork) it merges that pull request itself, but only when no
+# blocker applies, and only through `gh pr merge --merge --match-head-commit <pushed sha>`
+# (a merge commit, so the upstream SHAs survive). It still pushes nothing but upstream-sync/*.
+# Blockers (any one leaves the pull request open, title gets [auto-merge blocked]):
+#   a merge conflict (even in version lines only)      b fork-guard failed or tools/fork-guard.sh missing
+#   c invalid JSON in a changed manifest               d upstream changed .github/workflows/
+#   e the sync branch carries commits by a person      f the PR head is not the commit this run pushed
+# Hook-text and capability findings do not block; they stay in the pull request text.
 #
 # Run from the root of the fork checkout (full history, base branch checked out).
 # Input (environment):
@@ -10,6 +18,7 @@
 #   BASE             fork branch the pull request targets  (default: main)
 #   PLUGIN_PATHS     newline-separated paths scanned by capability-diff.sh (default: .)
 #   HOOK_PATHS_FILE  the fork's hook-text path list         (default: tools/hook-text-paths.txt)
+#   AUTO_MERGE       1/true merges a pull request without blockers (default: 0/false)
 #   REPO             owner/repo of the fork                (default: $GITHUB_REPOSITORY)
 #   UPSTREAM_URL     overrides the clone URL (tests)
 #   DRY_RUN=1        build and print everything, push and open nothing
@@ -20,6 +29,10 @@
 #   pr-updated       the open sync pull request got the newer upstream state
 #   pr-unchanged     the open sync pull request already carries upstream and the base
 #   pr-human-edits   the open sync branch has commits by a person; left alone
+# With AUTO_MERGE=1 the outcomes pr-created / pr-updated become:
+#   merged           the pull request was merged (pr_url set)
+#   pr-blocked       a blocker applies; the pull request stays open (pr_url set)
+#   merge-failed     gh pr merge refused (e.g. branch protection); the run fails, nothing else is tried
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -43,6 +56,37 @@ decide() {
 }
 summary() { [ -z "${GITHUB_STEP_SUMMARY:-}" ] || printf '%s\n' "$*" >>"$GITHUB_STEP_SUMMARY"; }
 
+# Auto-merge blockers, one entry per reason: block <letter a-f> <text>.
+blockers=()
+block() { blockers+=("**$1** $2"); }
+
+# (e) the sync branch ($1 = its remote tip) holds commits by a person that the base lacks.
+human_edits() {
+  [ -n "$(git log --first-parent --format='%ae' "$base..$1" 2>/dev/null | grep -v -F -x "$bot_email" || true)" ] \
+    && ! git merge-base --is-ancestor "$1" "$base"
+}
+
+# (c) one of the five plugin manifests, inside plugin_paths or below a .claude-plugin/ directory.
+manifest_in_scope() {
+  case ${1##*/} in plugin.json | marketplace.json | hooks.json | .mcp.json | package.json) ;; *) return 1 ;; esac
+  case "/$1" in */.claude-plugin/*) return 0 ;; esac
+  local p
+  for p in "${paths[@]}"; do
+    p=${p#./}; p=${p%/}
+    case $p in "" | .) return 0 ;; esac
+    case $1 in "$p" | "$p"/*) return 0 ;; esac
+  done
+  return 1
+}
+# Manifests the merge added or changed that are not valid JSON, one per line.
+invalid_manifests() {
+  local f
+  while IFS= read -r -d '' f; do
+    manifest_in_scope "$f" || continue
+    git show "HEAD:$f" | jq empty >/dev/null 2>&1 || printf '%s\n' "$f"
+  done < <(git diff --no-renames --name-only -z --diff-filter=d "$base" HEAD)
+}
+
 # The one place that writes to the remote. Anything but a sync branch is refused.
 push_sync_branch() { # branch expected-remote-sha (empty = must not exist yet)
   case "$1" in upstream-sync/*) ;; *) die "refusing to push '$1': only upstream-sync/* may be written" ;; esac
@@ -50,6 +94,12 @@ push_sync_branch() { # branch expected-remote-sha (empty = must not exist yet)
 }
 
 [[ $base_branch =~ ^[A-Za-z0-9._/-]+$ ]] || die "bad base branch name: $base_branch"
+case ${AUTO_MERGE:-0} in
+  1 | true) auto=1 ;;
+  0 | false | "") auto=0 ;;
+  *) die "AUTO_MERGE must be 1/true or 0/false, got '${AUTO_MERGE}'" ;;
+esac
+[ "$auto" = 0 ] || command -v jq >/dev/null || die "AUTO_MERGE needs jq"
 if [ -z "${UPSTREAM_URL:-}" ]; then
   [[ ${UPSTREAM:-} =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || die "UPSTREAM must be owner/repo"
   UPSTREAM_URL=https://github.com/$UPSTREAM.git
@@ -98,10 +148,10 @@ remote_sha=""
 if [ -n "$sb" ]; then
   git fetch -q origin "+refs/heads/$sb:refs/remotes/origin/$sb"
   remote_sha=$(git rev-parse "refs/remotes/origin/$sb")
-  if [ -n "$(git log --first-parent --format='%ae' "$base..$remote_sha" 2>/dev/null | grep -v -F -x "$bot_email" || true)" ] \
-    && ! git merge-base --is-ancestor "$remote_sha" "$base"; then
+  if human_edits "$remote_sha"; then
     echo "$sb carries commits by a person; not touching it."
     summary "Pull request #$pr_num carries commits by a person; the sync leaves it alone."
+    [ "$auto" = 0 ] || summary "Auto-merge blocked (e): not merged."
     decide pr-human-edits
     exit 0
   fi
@@ -128,6 +178,7 @@ if ! git merge --no-edit -m "$msg" "$up" >"$workdir/merge.log" 2>&1; then
   [ -n "$conflicts" ] || { cat "$workdir/merge.log" >&2; die "merge failed without conflicts"; }
   note "- **Merge conflict.** The branch carries the conflict markers as committed text; resolve them before merging. Files:"
   nhits=$((nhits + 1))
+  block a "Merge conflict: the branch carries conflict markers."
   while IFS= read -r c; do
     kind=""
     if bash "$here/version-conflict.sh" "$c"; then kind=" (version lines only)"; fi
@@ -147,6 +198,7 @@ if [ -n "$wf" ]; then
     if git cat-file -e "$base:$w" 2>/dev/null; then git checkout -q "$base" -- "$w"; else git rm -q -f -- "$w"; fi
   done <<<"$wf"
   git commit -q -m "chore(sync): withhold upstream workflow changes"
+  block d "Upstream changed \`.github/workflows/\`; the changes are withheld and need a person."
   note "- **Upstream changed workflow files.** They are withheld from this branch (the workflow token cannot push them); apply by hand if wanted:"
   nhits=$((nhits + 1))
   while IFS= read -r w; do note "  - \`$w\`"; done <<<"$wf"
@@ -186,15 +238,32 @@ guard_out=""
 if git cat-file -e "$base:tools/fork-guard.sh" 2>/dev/null; then
   mkdir -p .fork-guard-run
   git show "$base:tools/fork-guard.sh" >.fork-guard-run/fork-guard.sh
-  if guard_out=$(sh .fork-guard-run/fork-guard.sh 2>&1); then guard_state=passed; else guard_state=FAILED; nhits=$((nhits + 1)); fi
+  if guard_out=$(sh .fork-guard-run/fork-guard.sh 2>&1); then guard_state=passed; else
+    guard_state=FAILED; nhits=$((nhits + 1))
+    block b "fork-guard failed on the merged tree."
+  fi
   rm -rf .fork-guard-run
+else
+  block b "The fork has no \`tools/fork-guard.sh\`; a missing guard blocks, it does not pass."
+fi
+
+# (c) manifests changed by the merge must still parse (only checked when auto-merge is on)
+if [ "$auto" = 1 ]; then
+  bad_json=$(invalid_manifests)
+  if [ -n "$bad_json" ]; then
+    while IFS= read -r m; do block c "Invalid JSON in \`$m\`."; done <<<"$bad_json"
+  fi
 fi
 
 ncommits=$(git rev-list --no-merges --count "$base..$up")
 nfiles=$(wc -l <"$workdir/files.txt" | tr -d ' ')
 [ -s "$findings" ] || note "None."
 {
-  echo "Upstream \`$short\` (\`$up_branch\`) merged into \`$sb\`. **Nothing was merged into \`$base_branch\`:** a person reviews and merges this pull request."
+  if [ "$auto" = 1 ]; then
+    echo "Upstream \`$short\` (\`$up_branch\`) merged into \`$sb\`. Auto-merge is on for this fork: a pull request without blockers is merged into \`$base_branch\` with a merge commit."
+  else
+    echo "Upstream \`$short\` (\`$up_branch\`) merged into \`$sb\`. **Nothing was merged into \`$base_branch\`:** a person reviews and merges this pull request."
+  fi
   echo
   echo "| | |"
   echo "|---|---|"
@@ -203,7 +272,20 @@ nfiles=$(wc -l <"$workdir/files.txt" | tr -d ' ')
   echo "| Guardrail hits | $nhits |"
   echo "| Hook texts changed | $([ "$hook_hit" = 1 ] && echo YES || echo no) |"
   echo "| fork-guard on the merged tree | $guard_state |"
+  [ "$auto" = 0 ] || echo "| Auto-merge blockers | ${#blockers[@]} |"
   echo
+  if [ "$auto" = 1 ]; then
+    echo "## Auto-merge"
+    echo
+    if [ "${#blockers[@]}" -gt 0 ]; then
+      echo "**Blocked.** The pull request stays open for a person. Blockers:"
+      echo
+      printf -- '- %s\n' "${blockers[@]}"
+    else
+      echo "No blocker applies; the run merges the pull request if its head is still the pushed commit."
+    fi
+    echo
+  fi
   echo "## Guardrail findings"
   echo
   cat "$findings"
@@ -234,24 +316,61 @@ nfiles=$(wc -l <"$workdir/files.txt" | tr -d ' ')
 title="sync: upstream $short"
 [ "$hook_hit" = 0 ] || title="$title [hook texts changed]"
 [ "$guard_state" != FAILED ] || title="$title [fork-guard failed]"
+[ "$auto" = 0 ] || [ "${#blockers[@]}" = 0 ] || title="$title [auto-merge blocked]"
 
 if [ "$dry" = 1 ]; then
   cat "$workdir/body.md"
   echo "DRY RUN: would push $sb and open a pull request titled: $title"
+  if [ "$auto" = 1 ]; then
+    if [ "${#blockers[@]}" -gt 0 ]; then
+      echo "DRY RUN: auto-merge blocked by:"; printf -- '- %s\n' "${blockers[@]}"
+    else echo "DRY RUN: would auto-merge"; fi
+  fi
   decide pr-created
   exit 0
 fi
 
+pushed=$(git rev-parse HEAD)
 push_sync_branch "$sb" "$remote_sha"
 if [ -n "$pr_num" ]; then
   gh pr edit "$pr_num" -R "$repo" --title "$title" --body-file "$workdir/body.md"
   url=$(gh pr view "$pr_num" -R "$repo" --json url --jq .url)
   echo "Updated $url"
   summary "Updated the sync pull request for \`$short\`: $url"
-  decide pr-updated "$url"
+  decision=pr-updated
 else
   url=$(gh pr create -R "$repo" --base "$base_branch" --head "$sb" --title "$title" --body-file "$workdir/body.md")
   echo "Opened $url"
   summary "Opened the sync pull request for \`$short\`: $url"
-  decide pr-created "$url"
+  decision=pr-created
+  pr_num=${url##*/}
 fi
+[ "$auto" = 1 ] || { decide "$decision" "$url"; exit 0; }
+
+# ---- auto-merge: only a pull request without blockers, only the commit this run pushed
+[[ $pr_num =~ ^[0-9]+$ ]] || die "could not read the pull request number from '$url'"
+if [ "${#blockers[@]}" -eq 0 ]; then
+  head_now=$(gh pr view "$pr_num" -R "$repo" --json headRefOid --jq .headRefOid)
+  [ "$head_now" = "$pushed" ] || block f "The pull request head is \`${head_now:0:12}\`, not the pushed \`${pushed:0:12}\`."
+  if [ "${#blockers[@]}" -gt 0 ]; then # only (f) can have appeared here
+    printf '\n## Auto-merge blocked after the push\n\n- %s\n' "${blockers[0]}" >>"$workdir/body.md"
+    gh pr edit "$pr_num" -R "$repo" --title "$title [auto-merge blocked]" --body-file "$workdir/body.md"
+  fi
+fi
+if [ "${#blockers[@]}" -gt 0 ]; then
+  echo "Auto-merge blocked; the pull request stays open:"
+  printf -- '- %s\n' "${blockers[@]}"
+  summary "Auto-merge blocked, $url stays open:"
+  summary "$(printf -- '- %s\n' "${blockers[@]}")"
+  decide pr-blocked "$url"
+  exit 0
+fi
+# No bypass flags: a refusal (branch protection, required checks) fails the run.
+if ! gh pr merge "$pr_num" -R "$repo" --merge --match-head-commit "$pushed"; then
+  summary "Auto-merge of $url failed (gh pr merge refused); the pull request stays open."
+  decide merge-failed "$url"
+  die "gh pr merge refused $url (branch protection or a moved head?); nothing else was tried"
+fi
+echo "Merged $url (merge commit, head ${pushed:0:12})"
+summary "Merged $url into \`$base_branch\` (merge commit, head \`${pushed:0:12}\`)."
+decide merged "$url"

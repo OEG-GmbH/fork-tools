@@ -1,8 +1,9 @@
 # fork-tools
 
 Proposes the newest upstream state of a fork as a pull request, with the risky parts of the change
-listed in the pull request text. **It never merges and never pushes to the fork's base branch**:
-the only ref it writes is `upstream-sync/<date>`, and a person merges the pull request.
+listed in the pull request text. **By default it never merges and never pushes to the fork's base
+branch**: the only ref it writes is `upstream-sync/<date>`, and a person merges the pull request.
+A fork can opt in to [auto-merge](#auto-merge) of clean syncs.
 
 ## How it works
 
@@ -15,13 +16,14 @@ fork (schedule daily, plus `workflow_dispatch`). `sync.sh` does the work:
    is rebuilt from the current base and the newest upstream and its text is replaced (nothing changes
    if it already carries both). A branch with commits by a person is left alone.
 4. Push only through `push_sync_branch`, which refuses every ref outside `upstream-sync/*`.
+5. Only with `auto_merge: true`: merge the pull request if no blocker applies (see [Auto-merge](#auto-merge)).
 
 The pull request text lists the upstream commits, the changed files, the guardrail findings and the
 result of the fork's `tools/fork-guard.sh` on the merged tree (taken from the pre-merge tree, so a
 merge cannot swap the checker). Changes to `.github/workflows/` are left out of the branch (the
 workflow token may not push them) and listed.
 
-## Guardrails (all of them only report)
+## Guardrails (they report; with `auto_merge: true` some of them also block the merge)
 
 | Check | Script | Reports |
 |---|---|---|
@@ -47,6 +49,45 @@ Per plugin path, comparing the base branch with the merge result:
   `fetch(`, `http://`, `https://`, `curl`, `wget`, `child_process`, `spawn(`, `spawnSync(`, `exec(`, `execSync(`, `execFile(`, `eval(`, `new Function`, `npx`, `pip install`, `base64 -d`, `Bun.spawn`, `Bun.$`, `Deno.run`, `Deno.Command`, `subprocess`, `os.system`
 - anywhere in the repository: changes to `tools/fork-guard.sh` and `.github/workflows/`
 
+## Auto-merge
+
+Opt-in per fork with the input `auto_merge: true` (default `false`; with `false` the behaviour is
+exactly the one above). After the sync pull request is created or updated, `sync.sh` merges it into the
+base branch **only if none of these blockers applies**:
+
+| | Blocker | Check |
+|---|---|---|
+| a | merge conflict, also when only version lines conflict | the merge itself |
+| b | `fork-guard` failed on the merged tree, **or** the fork has no `tools/fork-guard.sh` (a missing guard blocks, it does not pass) | `tools/fork-guard.sh` from the pre-merge tree |
+| c | a plugin manifest changed by the merge is not valid JSON: `plugin.json`, `marketplace.json`, `hooks.json`, `.mcp.json`, `package.json` inside `plugin_paths` or below any `.claude-plugin/` directory | `jq empty` on each added or changed file of the merge result |
+| d | upstream changed files below `.github/workflows/` (they are withheld from the branch) | the withhold step |
+| e | the sync branch carries commits by a person (the existing "left alone" case) | commit authors since the base |
+| f | the head of the pull request is not exactly the commit this run pushed | `gh pr view --json headRefOid` against the pushed SHA, and `--match-head-commit` on the merge |
+
+Hook-text and capability findings do **not** block; they stay in the pull request text.
+
+- The merge is `gh pr merge <n> --merge --match-head-commit <sha>`: a merge commit, never squash or
+  rebase, so the upstream commit SHAs survive. No bypass flag is used. If GitHub refuses (branch
+  protection, required checks), the run fails with that message and nothing else is tried.
+- A blocked pull request stays open; its title gets `[auto-merge blocked]` and its text lists the
+  blockers. The same goes to the job summary (`GITHUB_STEP_SUMMARY`). The decision output is `merged`,
+  `pr-blocked` or `merge-failed` (instead of `pr-created` / `pr-updated`). Blocker e leaves the pull
+  request untouched as before (decision `pr-human-edits`, title and text unchanged); only the job summary says so.
+- `contents: write` lets the token write to the base branch. With auto-merge on, the only call in
+  `sync.sh` that does is `gh pr merge`; the one `git push` stays limited to `upstream-sync/*`. As before,
+  that is guaranteed by the code and the tests, not by the token.
+
+Limits of auto-merge:
+
+- It protects against a sync with a conflict, a broken patch, a broken manifest or foreign commits
+  landing on the base branch unreviewed. It does **not** judge what upstream changed: a malicious
+  upstream passes this gate. What runs on hosts has to be covered downstream (a separate pin with its own check).
+- Only manifests the merge added or changed are parsed; an already broken manifest that upstream does not touch is not reported.
+- An open pull request that already carries upstream and the base (`pr-unchanged`) is not merged by that
+  run, because its head was not pushed by it (blocker f). It is merged on the next run with a newer upstream,
+  or by a person. The same holds for a pull request whose merge was refused.
+- No retry and no `--auto`: if required checks are still running, GitHub refuses and the run fails.
+
 ## Caller
 
 ```yaml
@@ -71,11 +112,13 @@ jobs:
       base: ${{ inputs.base || 'main' }}
       plugin_paths: |
         plugins/example
+      auto_merge: true   # opt-in; omit for "pull request only"
 ```
 
 The fork needs "Allow GitHub Actions to create and approve pull requests". The token needs
 `contents: write` to push the sync branch; GitHub cannot scope that to one branch, so the guarantee
-that `main` stays untouched is `push_sync_branch` plus the tests, not the token.
+that `main` stays untouched (without `auto_merge`) or is written only by `gh pr merge` (with it) is
+`push_sync_branch` plus the tests, not the token.
 
 To try the workflow against an artificially old state, push a branch whose content is older than
 upstream and dispatch with `base` set to it: the pull request targets that branch.
@@ -94,3 +137,7 @@ This is a tripwire for the obvious, not a review.
 
 `bash tests/test.sh` builds throw-away repositories (and a stub `gh`) and holds every guardrail
 against a failing and a passing case; each sync case also checks that the origin's `main` did not move.
+The auto-merge cases cover each blocker a-f (no merge call, `main` unmoved, title and text), the
+success case (merge commit, `--merge --match-head-commit <pushed sha>`, upstream SHAs on `main`),
+a refused merge, and the default (`auto_merge` off: no merge call). The stub `gh` really merges into the
+origin, so a missing blocker moves `main` and turns the case red.
