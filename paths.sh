@@ -7,9 +7,12 @@
 #   "./a//b/" -> "a/b"); the repository root is ".".
 # Returns 1 (prints nothing) for an empty path, an absolute path, a ".." component, a leading ":"
 # (git pathspec magic), a newline or a glob character (* ? [ \): a plugin_path is a literal directory.
+_plugin_path_literal() { # 0 = a plain relative path: no pathspec magic, glob, newline or absolute root
+  case $1 in '' | /* | :* | *$'\n'* | *'*'* | *'?'* | *'['* | *'\'*) return 1 ;; esac
+}
 normalize_plugin_path() {
   local p=$1 seg out="" segs
-  case $p in '' | /* | :* | *$'\n'* | *'*'* | *'?'* | *'['* | *'\'*) return 1 ;; esac
+  _plugin_path_literal "$p" || return 1
   IFS=/ read -r -a segs <<<"$p"
   for seg in "${segs[@]}"; do
     case $seg in
@@ -18,5 +21,7 @@ normalize_plugin_path() {
     esac
     out=${out:+$out/}$seg
   done
+  # Dropping "./" can turn "./:(top)x" into pathspec magic: the result is checked again.
+  _plugin_path_literal "${out:-.}" || return 1
   printf '%s\n' "${out:-.}"
 }

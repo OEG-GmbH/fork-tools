@@ -9,9 +9,11 @@
 #   a merge conflict (even in version lines only)      b fork-guard failed or tools/fork-guard.sh missing
 #   c invalid JSON in a changed manifest               d upstream changed .github/workflows/
 #   e the sync branch carries commits by a person      f the PR is not the state this run checked
-#     (not OPEN, a draft, another target branch, a head that is not the pushed commit, a base
-#     branch that moved since the checks ran); a check that cannot be read blocks as well
-# A refused or queued merge fails the run. The merge is confirmed by reading the PR back.
+#     (a draft, another target branch, a head that is not the pushed commit, a base branch that
+#     moved since the checks ran, a repository that allows GitHub's own auto-merge); a check
+#     that cannot be read blocks as well
+# A PR that is already merged or closed, an unreadable PR state, a refused or queued merge and a
+# merge commit with other parents than [checked base, pushed head] fail the run.
 # Hook-text and capability findings do not block; they stay in the pull request text.
 #
 # Run from the root of the fork checkout (full history, base branch checked out).
@@ -36,7 +38,10 @@
 #   merged           the pull request was merged (pr_url set)
 #   pr-blocked       a blocker applies; the pull request stays open (pr_url set)
 #   merge-failed     gh pr merge refused (e.g. branch protection); the run fails, nothing else is tried
-#   merge-queued     gh pr merge returned but the pull request is not merged (merge queue); the run fails
+#   merge-queued     gh pr merge returned but the pull request is still open (merge queue); the run fails
+#   merged-unexpected the merge commit's parents are not [checked base, pushed head]; the run fails
+#   already-merged / pr-closed   the pull request was merged / closed by somebody else; the run fails
+#   check-failed     the state of the pull request could not be read after the push; the run fails
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -104,6 +109,16 @@ check_manifests() {
     jq -e -s 'length == 1' "$tmp" >/dev/null 2>&1 || rc=$?
     case $rc in 0) ;; 1 | 2) printf '%s\n' "$f" ;; *) echo "!jq failed on $f (exit $rc)" ;; esac
   done <"$workdir/changed.z"
+}
+
+# What tools/fork-guard.sh is in a tree: none, file (a regular blob, mode 100644 or 100755) or
+# other (directory, symlink, submodule).
+guard_kind() {
+  local line mode type
+  line=$(git ls-tree "$1" -- tools/fork-guard.sh) || die "check failed: cannot read the tree of $1"
+  [ -n "$line" ] || { echo none; return 0; }
+  read -r mode type _ <<<"${line%%$'\t'*}"
+  case "$mode $type" in "100644 blob" | "100755 blob") echo file ;; *) echo other ;; esac
 }
 
 # True when origin has the branch; a failed listing ends the run (it must not read as "free").
@@ -272,7 +287,11 @@ esac
 #     the checker; it runs against the merged tree.
 guard_state=none
 guard_out=""
-if git cat-file -e "$base:tools/fork-guard.sh" 2>/dev/null; then
+pre_kind=$(guard_kind "$base")
+if [ "$pre_kind" = other ]; then
+  guard_state=FAILED; nhits=$((nhits + 1)); guard_out="tools/fork-guard.sh in $base_branch is not a regular file"
+  block b "\`tools/fork-guard.sh\` in \`$base_branch\` is not a regular file (directory, symlink or submodule)."
+elif [ "$pre_kind" = file ]; then
   mkdir -p .fork-guard-run
   git show "$base:tools/fork-guard.sh" >.fork-guard-run/fork-guard.sh
   chmod +x .fork-guard-run/fork-guard.sh
@@ -283,8 +302,9 @@ if git cat-file -e "$base:tools/fork-guard.sh" 2>/dev/null; then
   fi
   rm -rf .fork-guard-run
   # The copy from the pre-merge tree passes even when the merge deleted the guard itself.
-  in_result=$(git ls-tree --name-only HEAD -- tools/fork-guard.sh) || die "check failed: cannot read the merge result"
-  [ -n "$in_result" ] || block b "The merge removes \`tools/fork-guard.sh\`; a result without a guard is not merged."
+  post_kind=$(guard_kind HEAD)
+  [ "$post_kind" != none ] || block b "The merge removes \`tools/fork-guard.sh\`; a result without a guard is not merged."
+  [ "$post_kind" != other ] || block b "The merge turns \`tools/fork-guard.sh\` into something other than a regular file."
 else
   block b "The fork has no \`tools/fork-guard.sh\`; a missing guard blocks, it does not pass."
 fi
@@ -397,72 +417,88 @@ fi
 # ---- auto-merge: only the pull request and the commit this run checked, read back from GitHub
 [[ $pr_num =~ ^[0-9]+$ ]] || die "could not read the pull request number from '$url'"
 nb_before=${#blockers[@]}
-late=()
-if state_json=$(gh pr view "$pr_num" -R "$repo" --json state,baseRefName,headRefOid,autoMergeRequest,isDraft,mergeStateStatus); then
-  pr_state=$(jq -r .state <<<"$state_json")
-  pr_base=$(jq -r .baseRefName <<<"$state_json")
-  pr_head=$(jq -r .headRefOid <<<"$state_json")
-  pr_draft=$(jq -r .isDraft <<<"$state_json")
-  pr_native=$(jq -r '.autoMergeRequest != null' <<<"$state_json")
-  [ "$pr_state" = OPEN ] || block f "The pull request is $pr_state, not OPEN."
-  [ "$pr_base" = "$base_branch" ] || block f "The pull request targets \`$pr_base\`, not \`$base_branch\`."
-  [ "$pr_head" = "$pushed" ] || block f "The pull request head is \`${pr_head:0:12}\`, not the pushed \`${pushed:0:12}\`."
-  [ "$pr_draft" = false ] || block f "The pull request is a draft."
-else
-  pr_native=false
-  block f "check failed: cannot read the pull request state."
+if ! state_json=$(gh pr view "$pr_num" -R "$repo" --json state,baseRefName,headRefOid,isDraft,mergeStateStatus); then
+  # The head was pushed and nothing is known about its state: never an "ok" outcome.
+  summary "Could not read the state of $url after the push; nothing was merged."
+  decide check-failed "$url"
+  die "check failed: cannot read the state of $url after the push"
 fi
+pr_state=$(jq -r .state <<<"$state_json")
+pr_base=$(jq -r .baseRefName <<<"$state_json")
+pr_head=$(jq -r .headRefOid <<<"$state_json")
+pr_draft=$(jq -r .isDraft <<<"$state_json")
+case $pr_state in
+  MERGED)
+    summary "$url is already merged (by somebody else); this run merged nothing."
+    decide already-merged "$url"
+    die "$url is already merged; this run did not merge it" ;;
+  CLOSED)
+    summary "$url was closed; this run merged nothing."
+    decide pr-closed "$url"
+    die "$url is closed; this run did not merge it" ;;
+esac
+[ "$pr_state" = OPEN ] || block f "The pull request is $pr_state, not OPEN."
+[ "$pr_base" = "$base_branch" ] || block f "The pull request targets \`$pr_base\`, not \`$base_branch\`."
+[ "$pr_head" = "$pushed" ] || block f "The pull request head is \`${pr_head:0:12}\`, not the pushed \`${pushed:0:12}\`."
+[ "$pr_draft" = false ] || block f "The pull request is a draft."
 if base_line=$(git ls-remote origin "refs/heads/$base_branch"); then
   base_now=${base_line%%[[:space:]]*}
   [ "$base_now" = "$base" ] || block f "\`$base_branch\` is \`${base_now:0:12}\` on origin, not the \`${base:0:12}\` the checks ran against."
 else
   block f "check failed: cannot read \`$base_branch\` on origin."
 fi
-# A merge GitHub was already told to do on its own would take a blocked head as well.
-if [ "$pr_native" = true ] && [ "${#blockers[@]}" -gt 0 ]; then
-  gh pr merge "$pr_num" -R "$repo" --disable-auto || die "could not disable the native auto-merge of $url"
-  still=$(gh pr view "$pr_num" -R "$repo" --json autoMergeRequest --jq '.autoMergeRequest != null')
-  [ "$still" = false ] || die "native auto-merge of $url is still set after --disable-auto"
-  late+=("GitHub's own auto-merge was set on this pull request; it has been disabled.")
+# GitHub's own auto-merge would merge a head on its own; it must be off for the repository.
+if allow_auto=$(gh api "repos/$repo" --jq .allow_auto_merge); then
+  [ "$allow_auto" = false ] || block f "Native auto-merge is enabled or unreadable (repository setting allow_auto_merge is \`$allow_auto\`)."
+else
+  block f "Native auto-merge is enabled or unreadable (cannot read the repository setting allow_auto_merge)."
 fi
-if [ "${#blockers[@]}" -gt "$nb_before" ] || [ "${#late[@]}" -gt 0 ]; then
+if [ "${#blockers[@]}" -gt "$nb_before" ]; then
   extra=""
-  for x in "${blockers[@]:nb_before}" "${late[@]}"; do extra+="- $x"$'\n'; done
+  for x in "${blockers[@]:nb_before}"; do extra+="- $x"$'\n'; done
   printf '\n## Auto-merge blocked after the push\n\n%s' "$extra" >>"$workdir/body.md"
   case $title in *'[auto-merge blocked]'*) ;; *) title="$title [auto-merge blocked]" ;; esac
   gh pr edit "$pr_num" -R "$repo" --title "$title" --body-file "$workdir/body.md"
 fi
 if [ "${#blockers[@]}" -gt 0 ]; then
   echo "Auto-merge blocked; the pull request stays open:"
-  printf -- '- %s\n' "${blockers[@]}" ${late[@]+"${late[@]}"}
+  printf -- '- %s\n' "${blockers[@]}"
   summary "Auto-merge blocked, $url stays open:"
-  summary "$(printf -- '- %s\n' "${blockers[@]}" ${late[@]+"${late[@]}"})"
+  summary "$(printf -- '- %s\n' "${blockers[@]}")"
   decide pr-blocked "$url"
   exit 0
 fi
 
 # No bypass flags: a refusal (branch protection, required checks) fails the run. Whatever gh says,
-# only the pull request read back as MERGED counts, and its commits must be in the base branch.
+# only the pull request read back as MERGED counts, and its merge commit must have exactly the
+# parents [the base this run checked, the head it pushed].
 mrc=0
 gh pr merge "$pr_num" -R "$repo" --merge --match-head-commit "$pushed" || mrc=$?
 after=$(gh pr view "$pr_num" -R "$repo" --json state,mergeCommit) \
   || die "check failed: cannot read $url after the merge call (gh pr merge exit $mrc)"
-if [ "$(jq -r .state <<<"$after")" = MERGED ] && [ -n "$(jq -r '.mergeCommit.oid // empty' <<<"$after")" ]; then
-  git fetch -q origin "+refs/heads/$base_branch:refs/remotes/origin/$base_branch" || die "check failed: cannot fetch $base_branch after the merge"
-  if ! git merge-base --is-ancestor "$pushed" "refs/remotes/origin/$base_branch"; then
-    summary "$url is merged, but the pushed commits are not in \`$base_branch\` (not a merge commit?)."
-    decide merge-failed "$url"
-    die "$url is merged without preserving the upstream commits; check the merge method of the repository"
+state_after=$(jq -r .state <<<"$after")
+merge_oid=$(jq -r '.mergeCommit.oid // empty' <<<"$after")
+if [ "$state_after" = MERGED ] && [ -n "$merge_oid" ]; then
+  parents=""
+  if git fetch -q origin "+refs/heads/$base_branch:refs/remotes/origin/$base_branch" && parents=$(git rev-list --parents -n1 "$merge_oid"); then
+    parents=${parents#"$merge_oid"}; parents=${parents# }
+  else
+    parents="(unreadable)"
   fi
-  echo "Merged $url (merge commit, head ${pushed:0:12})"
-  summary "Merged $url into \`$base_branch\` (merge commit, head \`${pushed:0:12}\`)."
+  if [ "$parents" != "$base $pushed" ]; then
+    summary "$url is merged, but its merge commit \`${merge_oid:0:12}\` has the parents \`$parents\`; expected \`$base $pushed\` (checked base, pushed head)."
+    decide merged-unexpected "$url"
+    die "$url is merged with unexpected parents: [$parents], expected [$base $pushed]"
+  fi
+  echo "Merged $url (merge commit ${merge_oid:0:12}, head ${pushed:0:12})"
+  summary "Merged $url into \`$base_branch\` (merge commit \`${merge_oid:0:12}\`, parents \`${base:0:12}\` and \`${pushed:0:12}\`)."
   decide merged "$url"
-elif [ "$mrc" -eq 0 ]; then
-  summary "$url is not merged: gh pr merge returned, but the pull request is still open (merge queue or native auto-merge)."
+elif [ "$mrc" -eq 0 ] && [ "$state_after" = OPEN ]; then
+  summary "$url is not merged: gh pr merge returned, but the pull request is still open (merge queue)."
   decide merge-queued "$url"
-  die "gh pr merge returned for $url but it is not merged (merge queue?); not reported as merged"
+  die "gh pr merge returned for $url but it is still open (merge queue?); not reported as merged"
 else
-  summary "Auto-merge of $url failed (gh pr merge refused); the pull request stays open."
+  summary "Auto-merge of $url failed (gh pr merge exit $mrc, state $state_after); nothing was merged by this run."
   decide merge-failed "$url"
-  die "gh pr merge refused $url (branch protection or a moved head?); nothing else was tried"
+  die "gh pr merge failed for $url (exit $mrc, state $state_after: branch protection or a moved head?); nothing else was tried"
 fi

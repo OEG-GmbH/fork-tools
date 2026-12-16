@@ -91,6 +91,7 @@ cd_repo; mkdir tools; echo 'true' >tools/fork-guard.sh; check "cd: fork-guard ch
 cd_repo; echo 'note' >>plug/README.md; check "cd: plugin path 'plug/.' is read as 'plug'" 0 "$(cd_run plug/.)"
 cd_repo; check "cd: plugin path with '..' is an error (2)" 2 "$(git commit -q --allow-empty -m e; bash "$root/capability-diff.sh" HEAD~1 HEAD ../x >/dev/null 2>&1; echo $?)"
 cd_repo; check "cd: absolute plugin path is an error (2)" 2 "$(git commit -q --allow-empty -m e; bash "$root/capability-diff.sh" HEAD~1 HEAD /etc >/dev/null 2>&1; echo $?)"
+cd_repo; echo 'note' >>plug/README.md; check "cd: './:(top)plug' (pathspec magic after dropping ./) is an error (2)" 2 "$(git add -A; git commit -qm c; bash "$root/capability-diff.sh" HEAD~1 HEAD './:(top)plug' >/dev/null 2>&1; echo $?)"
 cd_repo; check "cd: unknown plugin path is an error (2)" 2 "$(git commit -q --allow-empty -m e; bash "$root/capability-diff.sh" HEAD~1 HEAD nope >/dev/null 2>&1; echo $?)"
 cd_repo; check "cd: bad ref is an error (2)" 2 "$(bash "$root/capability-diff.sh" nope HEAD plug >/dev/null 2>&1; echo $?)"
 
@@ -135,8 +136,9 @@ mkdir -p "$T/stub"
 cat >"$T/stub/gh" <<'STUB'
 #!/usr/bin/env bash
 # gh stub. State lives in $STUB_DIR (prs.json, pr.head, pr.base, merged, am.off); the knobs are
-# STUB_* variables: MOVE_HEAD, MOVE_BASE, RETARGET, DRAFT, STATE, AUTOMERGE (read side);
-# VIEW_FAIL (state read fails); MERGE_FAIL, MERGE_QUEUE, MERGE_LOST, MERGE_SQUASH (merge side).
+# STUB_* variables: MOVE_HEAD, MOVE_BASE, RETARGET, DRAFT, STATE, ALLOW_AUTO, API_FAIL (read side);
+# VIEW_FAIL (state read fails); MERGE_FAIL, MERGE_QUEUE, MERGE_LOST, MERGE_SQUASH, MERGE_MOVE_BASE,
+# AFTER_STATE (merge side).
 d=$STUB_DIR
 echo "$*" >>"$d/calls.log"
 title=""; head=""; base=main
@@ -148,6 +150,9 @@ push_empty_commit() { # branch message: somebody else pushes to that branch of t
 }
 case "$1 $2" in
   "pr list") cat "$d/prs.json" ;;
+  "api repos/"*)
+    [ "${STUB_API_FAIL:-0}" != 1 ] || { echo "stub gh: HTTP 403" >&2; exit 1; }
+    echo "${STUB_ALLOW_AUTO-false}" ;;
   "pr view")
     br=$(cat "$d/pr.head" 2>/dev/null || true)
     case "$*" in
@@ -155,26 +160,23 @@ case "$1 $2" in
         [ "${STUB_VIEW_FAIL:-0}" != 1 ] || { echo "stub gh: HTTP 502" >&2; exit 1; }
         [ "${STUB_MOVE_HEAD:-0}" != 1 ] || push_empty_commit "$br" "pushed meanwhile"
         [ "${STUB_MOVE_BASE:-0}" != 1 ] || push_empty_commit main "base moved meanwhile"
-        am=null; { [ "${STUB_AUTOMERGE:-0}" != 1 ] || [ -e "$d/am.off" ]; } || am='{"enabledBy":{"login":"someone"}}'
         baseref=$(cat "$d/pr.base"); [ "${STUB_RETARGET:-0}" != 1 ] || baseref=develop
         draft=false; [ "${STUB_DRAFT:-0}" != 1 ] || draft=true
-        printf '{"state":"%s","baseRefName":"%s","headRefOid":"%s","autoMergeRequest":%s,"isDraft":%s,"mergeStateStatus":"CLEAN"}\n' \
-          "${STUB_STATE:-OPEN}" "$baseref" "$(tip "$br")" "$am" "$draft" ;;
-      *"--json autoMergeRequest"*)
-        if [ "${STUB_AUTOMERGE:-0}" = 1 ] && [ ! -e "$d/am.off" ]; then echo true; else echo false; fi ;;
+        printf '{"state":"%s","baseRefName":"%s","headRefOid":"%s","isDraft":%s,"mergeStateStatus":"CLEAN"}\n' \
+          "${STUB_STATE:-OPEN}" "$baseref" "$(tip "$br")" "$draft" ;;
       *mergeCommit*)
         if [ -s "$d/merged" ]; then printf '{"state":"MERGED","mergeCommit":{"oid":"%s"}}\n' "$(cat "$d/merged")"
-        else echo '{"state":"OPEN","mergeCommit":null}'; fi ;;
+        else printf '{"state":"%s","mergeCommit":null}\n' "${STUB_AFTER_STATE:-OPEN}"; fi ;;
       *) echo "https://example.invalid/pr/1" ;;
     esac ;;
   "pr merge") # merges like GitHub does: a merge commit, refused when --match-head-commit differs
-    case "$*" in *--disable-auto*) touch "$d/am.off"; exit 0 ;; esac
     [ "${STUB_MERGE_FAIL:-0}" != 1 ] || { echo "stub gh: base branch policy prohibits the merge" >&2; exit 1; }
     case "$*" in *" --merge "*) ;; *) echo "stub gh: merge needs --merge" >&2; exit 1 ;; esac
     br=$(cat "$d/pr.head"); want=""
     while [ $# -gt 0 ]; do case $1 in --match-head-commit) want=$2; shift ;; esac; shift; done
     [ "$(tip "$br")" = "$want" ] || { echo "stub gh: head branch was modified" >&2; exit 1; }
     [ "${STUB_MERGE_QUEUE:-0}" != 1 ] || exit 0   # queued: success exit, nothing merged
+    [ "${STUB_MERGE_MOVE_BASE:-0}" != 1 ] || push_empty_commit main "base moved right before the merge"
     rm -rf "$d/mg"
     git clone -q "$STUB_ORIGIN" "$d/mg" && git -C "$d/mg" checkout -q main || { echo "stub gh: clone failed" >&2; exit 1; }
     if [ "${STUB_MERGE_SQUASH:-0}" = 1 ]; then
@@ -424,7 +426,7 @@ SYNC_ENV=(env AUTO_MERGE=1 STUB_MERGE_FAIL=1)
 sy_fresh; sy_up sh -c 'echo more >>README.md'
 check "am: refused merge (branch protection) -> run fails (rc1)" rc1 "$(sy_run)"; main_same "am: refused merge"
 check "am: ... one merge attempt only" 1 "$(merges)"
-check "am: ... clear message" yes "$(grep -q 'gh pr merge refused' "$T/sync.out" && echo yes || echo no)"
+check "am: ... clear message" yes "$(grep -q 'gh pr merge failed' "$T/sync.out" && echo yes || echo no)"
 check "am: ... decision merge-failed" merge-failed "$(sed -n 's/^DECISION=//p' "$T/sync.out")"
 SYNC_ENV=(env AUTO_MERGE=1)
 
@@ -453,7 +455,7 @@ SYNC_ENV=(env)
 # structure: the only way onto the base branch is one gh pr merge with --merge and --match-head-commit
 code=$(grep -v '^[[:space:]]*#' "$root/sync.sh")
 check "am: exactly one merging gh pr merge in sync.sh code" 1 "$(grep -c 'gh pr merge "\$pr_num" -R "\$repo" --merge' <<<"$code")"
-check "am: ... and one gh pr merge --disable-auto, nothing else" 2 "$(grep -c 'gh pr merge "\$pr_num"' <<<"$code")"
+check "am: ... and no other gh pr merge (no native auto-merge handling)" 1 "$(grep -c 'gh pr merge "\$pr_num"' <<<"$code")"
 check "am: no leading + in the push refspec (it overrides the lease)" 0 "$(grep -c 'git push.*"+refs' <<<"$code" || true)"
 check "am: ... it passes --merge --match-head-commit" 1 "$(grep -c 'gh pr merge .* --merge --match-head-commit "\$pushed"' <<<"$code")"
 check "am: ... no squash, rebase, admin or auto in sync.sh code" 0 "$(grep -c -e '--squash' -e '--rebase' -e '--admin' -e '--auto' <<<"$code" || true)"
@@ -560,7 +562,7 @@ ok_norm() { check "paths: '$1' -> '$2'" "$2" "$(normalize_plugin_path "$1" || ec
 . "$root/paths.sh"
 ok_norm plug plug; ok_norm plug/ plug; ok_norm plug/. plug; ok_norm ./plug plug; ok_norm ./a//b/ a/b; ok_norm . .; ok_norm ./ .
 ok_norm /etc REFUSED; ok_norm ../x REFUSED; ok_norm a/../b REFUSED; ok_norm '' REFUSED; ok_norm ':(exclude)x' REFUSED; ok_norm 'pl*' REFUSED
-ok_norm 'a..b' 'a..b'
+ok_norm 'a..b' 'a..b'; ok_norm './:(top)x' REFUSED; ok_norm './:x' REFUSED; ok_norm './/:x' REFUSED
 SYNC_ENV=(env AUTO_MERGE=1 PLUGIN_PATHS=plug/.)
 sy_fresh; sy_up sh -c 'echo "{broken" >plug/hooks/hooks.json'
 check "am D: plugin_paths 'plug/.' still covers plug/hooks/hooks.json -> pr-blocked" pr-blocked "$(sy_run)"; am_blocked "am D: plug/." c
@@ -591,6 +593,19 @@ sy_up git rm -q tools/fork-guard.sh
 check "am G: upstream deletes tools/fork-guard.sh -> pr-blocked" pr-blocked "$(sy_run)"; am_blocked "am G: guard deleted" b
 check "am G: ... body says the merge removes it" yes "$(body_has 'The merge removes `tools/fork-guard.sh`')"
 
+# G: a guard that is a directory, a symlink or a submodule is not a guard
+for kind in dir symlink; do
+  sy_fresh; cd "$T/up" && git fetch -q "$T/origin.git" main && git merge -q --ff-only FETCH_HEAD
+  if [ "$kind" = dir ]; then sy_up sh -c 'git rm -q tools/fork-guard.sh; mkdir tools/fork-guard.sh; echo x >tools/fork-guard.sh/x'
+  else sy_up sh -c 'git rm -q tools/fork-guard.sh; ln -s nowhere tools/fork-guard.sh'; fi
+  check "am G: the merge turns the guard into a $kind -> pr-blocked" pr-blocked "$(sy_run)"; am_blocked "am G: guard is a $kind" b
+  check "am G: ... body says so" yes "$(body_has 'something other than a regular file')"
+done
+sy_fresh; cd "$T/fork" && git rm -q tools/fork-guard.sh && ln -s nowhere tools/fork-guard.sh && git add -A && git commit -qm "guard as symlink" && git push -q origin HEAD:main
+sy_up sh -c 'echo more >>README.md'
+check "am G: the pre-merge guard is a symlink -> pr-blocked" pr-blocked "$(sy_run)"; am_blocked "am G: pre-merge guard symlink" b
+check "am G: ... body says so" yes "$(body_has 'is not a regular file')"
+
 # B: the merge is bound to the state that was checked, and only a read-back MERGED counts
 bound() { # label env-assignment
   SYNC_ENV=(env AUTO_MERGE=1 "$2"); sy_fresh; sy_up sh -c 'echo more >>README.md'
@@ -600,8 +615,8 @@ bound() { # label env-assignment
 }
 bound "target branch changed" STUB_RETARGET=1; main_same "am B: retarget"
 check "am B: ... body names the branch" yes "$(body_has 'targets `develop`')"
-bound "pull request closed" STUB_STATE=CLOSED; main_same "am B: closed"
 bound "pull request is a draft" STUB_DRAFT=1; main_same "am B: draft"
+bound "pull request in an unknown state" STUB_STATE=SOMETHING_NEW; main_same "am B: unknown state"
 bound "head moved before the merge" STUB_MOVE_HEAD=1; main_same "am B: head"
 bound "base branch moved since the checks" STUB_MOVE_BASE=1
 check "am B: ... the upstream commit did not reach main" no "$(git -C "$T/origin.git" merge-base --is-ancestor "$(git -C "$T/up" rev-parse HEAD)" main && echo yes || echo no)"
@@ -610,21 +625,32 @@ SYNC_ENV=(env AUTO_MERGE=1 'STUB_GIT_FAIL=ls-remote origin refs/heads/main'); sy
 check "am B: base branch unreadable -> pr-blocked" pr-blocked "$(sy_run)"; check "am B: ... no merge call" 0 "$(merges)"
 check "am B: ... says check failed" yes "$(body_has 'check failed: cannot read `main` on origin')"
 SYNC_ENV=(env AUTO_MERGE=1 STUB_VIEW_FAIL=1); sy_fresh; sy_up sh -c 'echo more >>README.md'
-check "am B: pull request state unreadable -> pr-blocked" pr-blocked "$(sy_run)"; main_same "am B: state unreadable"
+check "am B: pull request state unreadable after the push -> run fails (rc1), never a success outcome" rc1 "$(sy_run)"; main_same "am B: state unreadable"
+check "am B: ... decision check-failed" check-failed "$(sed -n 's/^DECISION=//p' "$T/sync.out")"
 check "am B: ... no merge call" 0 "$(merges)"
-check "am B: ... says check failed" yes "$(body_has 'check failed: cannot read the pull request state')"
+check "am B: ... says check failed" yes "$(grep -q 'check failed: cannot read the state of' "$T/sync.out" && echo yes || echo no)"
 SYNC_ENV=(env AUTO_MERGE=1 'STUB_GIT_FAIL=ls-remote --heads origin'); sy_fresh; sy_up sh -c 'echo more >>README.md'
 check "am A: listing the branches of origin fails -> run fails (rc1), nothing pushed" rc1 "$(sy_run)"; check "am A: ... no branch" 0 "$(branches | wc -l)"
 check "am A: ... says check failed" yes "$(grep -q 'check failed: cannot list the branches of origin' "$T/sync.out" && echo yes || echo no)"
-# GitHub's own auto-merge on a blocked pull request is switched off, and the text says so
-SYNC_ENV=(env AUTO_MERGE=1 STUB_AUTOMERGE=1); sy_fresh; sy_up sh -c 'echo line >>plug/hooks/a.ts'
-check "am B: native auto-merge set, blocker present -> pr-blocked" pr-blocked "$(sy_run)"; main_same "am B: native auto-merge"
-check "am B: ... --disable-auto was called" 1 "$(grep -c -e '--disable-auto' "$STUB_DIR/calls.log")"
-check "am B: ... body says it was disabled" yes "$(body_has "GitHub's own auto-merge was set")"
-check "am B: ... no merge was made" 0 "$(grep -c -e '--merge' "$STUB_DIR/calls.log" || true)"
-sy_fresh; sy_up sh -c 'echo more >>README.md'
-check "am B: native auto-merge set, no blocker -> merged, nothing disabled" merged "$(sy_run)"
-check "am B: ... no --disable-auto call" 0 "$(grep -c -e '--disable-auto' "$STUB_DIR/calls.log" || true)"
+# somebody else merged or closed the pull request: no "blocked" report, the run is red
+for st in MERGED CLOSED; do
+  SYNC_ENV=(env AUTO_MERGE=1 "STUB_STATE=$st"); sy_fresh; sy_up sh -c 'echo more >>README.md'
+  want=already-merged; [ "$st" = CLOSED ] && want=pr-closed
+  check "am B: state $st before the merge -> run fails (rc1)" rc1 "$(sy_run)"; main_same "am B: $st"
+  check "am B: ... decision $want" "$want" "$(sed -n 's/^DECISION=//p' "$T/sync.out")"
+  check "am B: ... no merge call" 0 "$(merges)"
+done
+# GitHub's own auto-merge is a repository setting: only an exact "false" lets the run merge
+for v in true null ''; do
+  SYNC_ENV=(env AUTO_MERGE=1 "STUB_ALLOW_AUTO=$v"); sy_fresh; sy_up sh -c 'echo more >>README.md'
+  check "am B: allow_auto_merge='$v' -> pr-blocked" pr-blocked "$(sy_run)"; main_same "am B: allow_auto_merge '$v'"
+  check "am B: ... no merge call" 0 "$(merges)"
+  check "am B: ... body names the setting" yes "$(body_has 'Native auto-merge is enabled or unreadable')"
+done
+SYNC_ENV=(env AUTO_MERGE=1 STUB_API_FAIL=1); sy_fresh; sy_up sh -c 'echo more >>README.md'
+check "am B: allow_auto_merge unreadable -> pr-blocked" pr-blocked "$(sy_run)"; check "am B: ... no merge call" 0 "$(merges)"
+SYNC_ENV=(env AUTO_MERGE=1 STUB_ALLOW_AUTO=false); sy_fresh; sy_up sh -c 'echo more >>README.md'
+check "am B: allow_auto_merge=false -> merged" merged "$(sy_run)"
 # a queued merge is not a merge; a merge whose answer was lost is read back
 SYNC_ENV=(env AUTO_MERGE=1 STUB_MERGE_QUEUE=1); sy_fresh; sy_up sh -c 'echo more >>README.md'
 check "am B: gh pr merge returns but the pr stays open -> run fails (rc1)" rc1 "$(sy_run)"; main_same "am B: queued"
@@ -633,7 +659,17 @@ SYNC_ENV=(env AUTO_MERGE=1 STUB_MERGE_LOST=1); sy_fresh; sy_up sh -c 'echo more 
 check "am B: merge done but the answer was lost -> read back as merged" merged "$(sy_run)"
 SYNC_ENV=(env AUTO_MERGE=1 STUB_MERGE_SQUASH=1); sy_fresh; sy_up sh -c 'echo more >>README.md'
 check "am B: merged without the upstream commits -> run fails (rc1)" rc1 "$(sy_run)"
-check "am B: ... decision merge-failed" merge-failed "$(sed -n 's/^DECISION=//p' "$T/sync.out")"
+check "am B: ... decision merged-unexpected" merged-unexpected "$(sed -n 's/^DECISION=//p' "$T/sync.out")"
+check "am B: ... the summary names expected and actual parents" yes "$(grep -q 'expected' "$T/sync.out" && echo yes || echo no)"
+# the base moves after the last read: the merge commit has other parents than the ones that were checked
+SYNC_ENV=(env AUTO_MERGE=1 STUB_MERGE_MOVE_BASE=1); sy_fresh; sy_up sh -c 'echo more >>README.md'
+check "am B: base moved right before the merge -> run fails (rc1)" rc1 "$(sy_run)"
+check "am B: ... decision merged-unexpected" merged-unexpected "$(sed -n 's/^DECISION=//p' "$T/sync.out")"
+check "am B: ... both SHAs in the output" yes "$(grep -c 'unexpected parents: \[' "$T/sync.out" | awk '{print ($1 > 0) ? "yes" : "no"}')"
+# queued only when the pull request is open; closed or merged without a commit is a failed merge
+SYNC_ENV=(env AUTO_MERGE=1 STUB_MERGE_QUEUE=1 STUB_AFTER_STATE=CLOSED); sy_fresh; sy_up sh -c 'echo more >>README.md'
+check "am B: call returns, pr reads CLOSED -> run fails (rc1)" rc1 "$(sy_run)"
+check "am B: ... decision merge-failed, not merge-queued" merge-failed "$(sed -n 's/^DECISION=//p' "$T/sync.out")"
 SYNC_ENV=(env)
 
 # dry run writes nothing
